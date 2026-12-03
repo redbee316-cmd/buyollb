@@ -7,7 +7,9 @@ import type {
   AiInquiry,
   AppState,
   AuditLogEntry,
+  CampaignSettings,
   DepositItem,
+  GiftCatalogItem,
   GroupMember,
   LenderInfo,
   LoanItem,
@@ -15,6 +17,7 @@ import type {
   MyGroupEntry,
   NotificationCategory,
   NotificationItem,
+  OrderRecord,
   PendingGroupPayment,
   PendingJoinRequest,
   Plan,
@@ -26,6 +29,13 @@ import type {
   TransactionItem,
   UserSettings,
 } from '../src/types/buyoll.ts';
+import {
+  DEFAULT_CAMPAIGN_SETTINGS,
+  DEFAULT_GIFT_CATALOG,
+  evaluateFreeGift,
+  resolveProductCampaignPricing,
+} from '../shared/promotions.ts';
+import { applyAdditiveMigrations } from './migrations.ts';
 import {
   BM,
   C10,
@@ -136,12 +146,17 @@ export interface ServerDatabase {
   till: string;
   banner: string;
   userSettings?: Record<string, UserSettings>;
+  campaignSettings?: CampaignSettings;
+  giftCatalog?: GiftCatalogItem[];
+  orders?: OrderRecord[];
+  migrationsApplied?: string[];
 }
 
 export const DATA_DIR = process.env.DATA_DIR?.trim()
   ? path.resolve(process.env.DATA_DIR.trim())
   : path.resolve(process.cwd(), 'data');
 export const UPLOADS_DIR = path.resolve(DATA_DIR, 'uploads');
+export const GIFT_UPLOADS_DIR = path.resolve(UPLOADS_DIR, 'gifts');
 const DB_FILE = path.resolve(DATA_DIR, 'buyoll-db.json');
 const MEMBERS_DB_FILE = path.resolve(DATA_DIR, 'members-db.json');
 const MERCHANTS_DB_FILE = path.resolve(DATA_DIR, 'merchants-db.json');
@@ -326,6 +341,13 @@ function createInitialDb(preserveAdmin?: { salt: string; hash: string; canonical
     till: base.till,
     banner: base.banner,
     userSettings: {},
+    campaignSettings: {
+      blackFriday: { ...DEFAULT_CAMPAIGN_SETTINGS.blackFriday },
+      cyberMonday: { ...DEFAULT_CAMPAIGN_SETTINGS.cyberMonday },
+    },
+    giftCatalog: DEFAULT_GIFT_CATALOG.map((g) => ({ ...g })),
+    orders: [],
+    migrationsApplied: [],
   };
 }
 
@@ -337,6 +359,7 @@ let lendersCache: RoleDatabase | null = null;
 export function ensureDirs() {
   if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
   if (!fs.existsSync(UPLOADS_DIR)) fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+  if (!fs.existsSync(GIFT_UPLOADS_DIR)) fs.mkdirSync(GIFT_UPLOADS_DIR, { recursive: true });
 }
 
 function loadRoleDb(
@@ -780,6 +803,10 @@ export function getDb(): ServerDatabase {
           revokedTokens: (raw.revokedTokens || []).slice(-500),
           userSettings: raw.userSettings || {},
         };
+        const { appliedNow } = applyAdditiveMigrations(dbCache);
+        if (appliedNow.length > 0) {
+          saveDb();
+        }
         return dbCache;
       }
     } catch {
@@ -787,6 +814,7 @@ export function getDb(): ServerDatabase {
     }
   }
   dbCache = createInitialDb();
+  applyAdditiveMigrations(dbCache);
   saveDb();
   return dbCache;
 }
@@ -982,37 +1010,51 @@ export function buildClientState(
     .map((p) => p.id);
 
   const votesMap = db.moderatorVotesByGroup || {};
+  const campaignSettings = db.campaignSettings || DEFAULT_CAMPAIGN_SETTINGS;
+  const merchantNameForSession = session.merchantName || session.name;
 
-  const productsForUser: Product[] = db.products.map((p) => ({
-    ...p,
-    aiInquiries: getScopedAiHistory(p, session),
-    featured: activeFeatIds.includes(p.id),
-    promoted: activePromoIds.includes(p.id),
-    g: enforceProductGroups(
-      p.g.map((g) => {
-        const groupVotes = votesMap[`${p.id}:${g.n}`] || {};
-        const counts: Record<string, number> = {};
-        Object.values(groupVotes).forEach((candidate) => {
-          counts[candidate] = (counts[candidate] || 0) + 1;
-        });
-        return {
-          ...g,
-          moderatorVotes: counts,
-          myModVote: session.role === 'member' ? groupVotes[session.userId] : undefined,
-          r: g.r.map((m) => {
-            const { userId, ...cleanMember } = m as GroupMember & { userId?: string };
-            const isCurrentMember =
-              session.role === 'member' &&
-              (userId ? userId === session.userId : m.n === session.name);
-            return {
-              ...cleanMember,
-              me: isCurrentMember,
-            };
-          }),
-        };
-      })
-    ),
-  }));
+  const productsForUser: Product[] = db.products.map((p) => {
+    const activeCampaign = resolveProductCampaignPricing(p, campaignSettings, now);
+    const effectivePrice = activeCampaign ? activeCampaign.campaignPrice : p.p;
+    const isOwnerOrAdmin =
+      session.role === 'admin' || (session.role === 'merchant' && p.m === merchantNameForSession);
+    const giftEval = evaluateFreeGift(p, now);
+    const publicGift = giftEval.available ? p.freeGift : isOwnerOrAdmin ? p.freeGift : null;
+
+    return {
+      ...p,
+      freeGift: publicGift,
+      activeCampaign,
+      effectivePrice,
+      aiInquiries: getScopedAiHistory(p, session),
+      featured: activeFeatIds.includes(p.id),
+      promoted: activePromoIds.includes(p.id),
+      g: enforceProductGroups(
+        p.g.map((g) => {
+          const groupVotes = votesMap[`${p.id}:${g.n}`] || {};
+          const counts: Record<string, number> = {};
+          Object.values(groupVotes).forEach((candidate) => {
+            counts[candidate] = (counts[candidate] || 0) + 1;
+          });
+          return {
+            ...g,
+            moderatorVotes: counts,
+            myModVote: session.role === 'member' ? groupVotes[session.userId] : undefined,
+            r: g.r.map((m) => {
+              const { userId, ...cleanMember } = m as GroupMember & { userId?: string };
+              const isCurrentMember =
+                session.role === 'member' &&
+                (userId ? userId === session.userId : m.n === session.name);
+              return {
+                ...cleanMember,
+                me: isCurrentMember,
+              };
+            }),
+          };
+        })
+      ),
+    };
+  });
 
   const groupPaymentsForUser = db.groupPayments.map((gp) => ({
     ...gp,
@@ -1157,11 +1199,20 @@ export function buildClientState(
     merchantPlans,
     revenueLedger: session.role === 'admin' ? (db.revenueLedger || []) : undefined,
     settings: getUserSettings(db, session.userId),
+    campaignSettings,
+    giftCatalog: (db.giftCatalog || DEFAULT_GIFT_CATALOG).filter((g) => g.active !== false),
+    orders: (db.orders || []).filter((o) => {
+      if (session.role === 'admin') return true;
+      if (session.role === 'merchant') return o.merchant === merchantNameForSession;
+      if (session.role === 'member') return o.userId ? o.userId === session.userId : o.buyerName === session.name;
+      return false;
+    }),
   };
 }
 
 export function buildPublicShopState(db: ServerDatabase): AppState {
   const now = Date.now();
+  const campaignSettings = db.campaignSettings || DEFAULT_CAMPAIGN_SETTINGS;
   const activeFeatIds = db.products
     .filter((p) => {
       const activeByFlag = p.featured && (!p.featuredUntil || p.featuredUntil >= now);
@@ -1175,21 +1226,29 @@ export function buildPublicShopState(db: ServerDatabase): AppState {
     })
     .map((p) => p.id);
 
-  const publicProducts: Product[] = db.products.map((p) => ({
-    ...p,
-    aiInquiries: [],
-    featured: activeFeatIds.includes(p.id),
-    promoted: activePromoIds.includes(p.id),
-    g: enforceProductGroups(
-      p.g.map((g) => ({
-        ...g,
-        r: g.r.map((m) => {
-          const { userId: _userId, ...cleanMember } = m as GroupMember & { userId?: string };
-          return { ...cleanMember, me: false };
-        }),
-      }))
-    ),
-  }));
+  const publicProducts: Product[] = db.products.map((p) => {
+    const activeCampaign = resolveProductCampaignPricing(p, campaignSettings, now);
+    const effectivePrice = activeCampaign ? activeCampaign.campaignPrice : p.p;
+    const giftEval = evaluateFreeGift(p, now);
+    return {
+      ...p,
+      freeGift: giftEval.available ? p.freeGift : null,
+      activeCampaign,
+      effectivePrice,
+      aiInquiries: [],
+      featured: activeFeatIds.includes(p.id),
+      promoted: activePromoIds.includes(p.id),
+      g: enforceProductGroups(
+        p.g.map((g) => ({
+          ...g,
+          r: g.r.map((m) => {
+            const { userId: _userId, ...cleanMember } = m as GroupMember & { userId?: string };
+            return { ...cleanMember, me: false };
+          }),
+        }))
+      ),
+    };
+  });
 
   const totalRegistered =
     getMembersDb().users.length +
@@ -1234,6 +1293,8 @@ export function buildPublicShopState(db: ServerDatabase): AppState {
     wishlist: [],
     joinRequests: [],
     settings: { privateAlerts: true, groupReminders: true },
+    campaignSettings,
+    giftCatalog: (db.giftCatalog || DEFAULT_GIFT_CATALOG).filter((g) => g.active !== false),
   };
 }
 

@@ -1,6 +1,16 @@
 import React, { useState } from 'react';
+import { DEFAULT_CAMPAIGN_SETTINGS, DEFAULT_GIFT_CATALOG, isCampaignWindowActive } from '../../shared/promotions';
 import { LN } from '../utils/defaults';
-import type { AppState, DepositItem, RevenueCategory, RevenueEntry, Tab, UserSettings } from '../types/buyoll';
+import type {
+  AppState,
+  CampaignSettings,
+  DepositItem,
+  GiftCatalogItem,
+  RevenueCategory,
+  RevenueEntry,
+  Tab,
+  UserSettings,
+} from '../types/buyoll';
 import { BM, K, dn } from '../utils/format';
 import { PageTop, ProductThumb, ProfileView, WishlistView } from './SharedViews';
 import type { AuthModalMode } from './LoginView';
@@ -23,6 +33,10 @@ interface AdminViewProps {
   onTogglePromoteProduct: (pid: number) => void;
   onRemoveProduct: (pid: number) => void;
   onSaveSettings: (till: string, banner: string) => void;
+  onSaveCampaigns?: (payload: {
+    campaignSettings?: CampaignSettings;
+    giftCatalog?: GiftCatalogItem[];
+  }) => Promise<void> | void;
   onToggleWishlist: (pid: number) => void;
   onAuthenticated: (state: AppState) => void;
   onToast: (msg: string) => void;
@@ -50,6 +64,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
   onTogglePromoteProduct,
   onRemoveProduct,
   onSaveSettings,
+  onSaveCampaigns,
   onToggleWishlist,
   onAuthenticated,
   onToast,
@@ -61,6 +76,13 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const { tab: t } = state;
   const [tillVal, setTillVal] = useState(state.till);
   const [bannerVal, setBannerVal] = useState(state.banner);
+  const [campDraft, setCampDraft] = useState<CampaignSettings>(
+    () => state.campaignSettings || DEFAULT_CAMPAIGN_SETTINGS
+  );
+  const [catalogDraft, setCatalogDraft] = useState<GiftCatalogItem[]>(
+    () => state.giftCatalog || DEFAULT_GIFT_CATALOG
+  );
+  const [newGiftName, setNewGiftName] = useState('');
   const [modFilter, setModFilter] = useState<'all' | 'featured' | 'promoted' | 'hidden'>('all');
   const [revPeriod, setRevPeriod] = useState<'day' | 'month' | 'year' | 'all'>('day');
   const wishlistCount = (state.wishlist || []).length;
@@ -548,6 +570,9 @@ export const AdminView: React.FC<AdminViewProps> = ({
   }
 
   if (t === 'set') {
+    const bfActive = isCampaignWindowActive(campDraft.blackFriday).active;
+    const cmActive = isCampaignWindowActive(campDraft.cyberMonday).active;
+
     return (
       <>
         <PageTop title="Platform settings" backTab="profile" onBack={() => onGo('profile')} />
@@ -571,6 +596,194 @@ export const AdminView: React.FC<AdminViewProps> = ({
             ← Back to Profile &amp; Notification Settings
           </button>
         </div>
+
+        {onSaveCampaigns && (
+          <div className="card">
+            <h3 style={{ marginBottom: '4px' }}>
+              🏷️ Seasonal Campaigns (Annual MM-DD) &amp; Free Gift Catalog
+            </h3>
+            <p className="mu" style={{ marginBottom: '8px' }}>
+              Use recurring MM-DD dates (e.g. 11-24 to 11-30) so campaigns work every year without
+              code edits.
+            </p>
+
+            {/* Black Friday Window */}
+            <div style={{ padding: '8px', border: '1px solid #e4e4e7', borderRadius: '10px', marginBottom: '8px' }}>
+              <div className="row sp">
+                <label className="row" style={{ gap: '8px', cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={campDraft.blackFriday.enabled}
+                    onChange={(e) =>
+                      setCampDraft((prev) => ({
+                        ...prev,
+                        blackFriday: { ...prev.blackFriday, enabled: e.target.checked },
+                      }))
+                    }
+                    style={{ width: 'auto', margin: 0 }}
+                  />
+                  <b>🖤 Black Friday Window</b>
+                </label>
+                <span className={`bd ${bfActive ? '' : 'p'}`}>
+                  {bfActive ? 'Active Now' : 'Scheduled'}
+                </span>
+              </div>
+              <div className="row" style={{ gap: '8px', marginTop: '6px' }}>
+                <div style={{ flex: 1 }}>
+                  <label className="mu">Start (MM-DD)</label>
+                  <input
+                    placeholder="11-24"
+                    value={campDraft.blackFriday.startMonthDay}
+                    onChange={(e) =>
+                      setCampDraft((prev) => ({
+                        ...prev,
+                        blackFriday: { ...prev.blackFriday, startMonthDay: e.target.value },
+                      }))
+                    }
+                  />
+                </div>
+                <div style={{ flex: 1 }}>
+                  <label className="mu">End (MM-DD)</label>
+                  <input
+                    placeholder="11-30"
+                    value={campDraft.blackFriday.endMonthDay}
+                    onChange={(e) =>
+                      setCampDraft((prev) => ({
+                        ...prev,
+                        blackFriday: { ...prev.blackFriday, endMonthDay: e.target.value },
+                      }))
+                    }
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Cyber Monday Window */}
+            <div style={{ padding: '8px', border: '1px solid #e4e4e7', borderRadius: '10px', marginBottom: '10px' }}>
+              <div className="row sp">
+                <label className="row" style={{ gap: '8px', cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={campDraft.cyberMonday.enabled}
+                    onChange={(e) =>
+                      setCampDraft((prev) => ({
+                        ...prev,
+                        cyberMonday: { ...prev.cyberMonday, enabled: e.target.checked },
+                      }))
+                    }
+                    style={{ width: 'auto', margin: 0 }}
+                  />
+                  <b>💻 Cyber Monday Window</b>
+                </label>
+                <span className={`bd ${cmActive ? '' : 'p'}`}>
+                  {cmActive ? 'Active Now' : 'Scheduled'}
+                </span>
+              </div>
+              <div className="row" style={{ gap: '8px', marginTop: '6px' }}>
+                <div style={{ flex: 1 }}>
+                  <label className="mu">Start (MM-DD)</label>
+                  <input
+                    placeholder="12-01"
+                    value={campDraft.cyberMonday.startMonthDay}
+                    onChange={(e) =>
+                      setCampDraft((prev) => ({
+                        ...prev,
+                        cyberMonday: { ...prev.cyberMonday, startMonthDay: e.target.value },
+                      }))
+                    }
+                  />
+                </div>
+                <div style={{ flex: 1 }}>
+                  <label className="mu">End (MM-DD)</label>
+                  <input
+                    placeholder="12-07"
+                    value={campDraft.cyberMonday.endMonthDay}
+                    onChange={(e) =>
+                      setCampDraft((prev) => ({
+                        ...prev,
+                        cyberMonday: { ...prev.cyberMonday, endMonthDay: e.target.value },
+                      }))
+                    }
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Starter Gift Catalog */}
+            <b style={{ fontSize: '13px' }}>🎁 Admin Starter Gift Catalog</b>
+            <div style={{ marginTop: '6px', marginBottom: '8px' }}>
+              {catalogDraft.map((item) => (
+                <div key={item.id} className="row sp" style={{ padding: '4px 0', borderBottom: '1px solid #f1f5f9' }}>
+                  <label className="row" style={{ gap: '8px', cursor: 'pointer', fontSize: '13px' }}>
+                    <input
+                      type="checkbox"
+                      checked={item.active !== false}
+                      onChange={(e) =>
+                        setCatalogDraft((prev) =>
+                          prev.map((x) => (x.id === item.id ? { ...x, active: e.target.checked } : x))
+                        )
+                      }
+                      style={{ width: 'auto', margin: 0 }}
+                    />
+                    <span>{item.name}</span>
+                  </label>
+                  <button
+                    type="button"
+                    className="btn o sm"
+                    onClick={() => setCatalogDraft((prev) => prev.filter((x) => x.id !== item.id))}
+                  >
+                    Remove
+                  </button>
+                </div>
+              ))}
+              <div className="row" style={{ marginTop: '6px' }}>
+                <input
+                  placeholder="Add catalog gift name..."
+                  value={newGiftName}
+                  onChange={(e) => setNewGiftName(e.target.value)}
+                  style={{ margin: 0 }}
+                />
+                <button
+                  type="button"
+                  className="btn o sm"
+                  onClick={() => {
+                    const clean = newGiftName.trim();
+                    if (clean.length < 2) {
+                      onToast('Enter a gift name (at least 2 chars)');
+                      return;
+                    }
+                    setCatalogDraft((prev) => [
+                      ...prev,
+                      {
+                        id: `gift-${Date.now().toString(36)}`,
+                        name: clean,
+                        imageUrl: null,
+                        active: true,
+                      },
+                    ]);
+                    setNewGiftName('');
+                  }}
+                >
+                  + Add
+                </button>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              className="btn y bl"
+              onClick={() =>
+                void onSaveCampaigns({
+                  campaignSettings: campDraft,
+                  giftCatalog: catalogDraft,
+                })
+              }
+            >
+              Save Campaigns &amp; Gift Catalog
+            </button>
+          </div>
+        )}
+
         <div className="card mu">
           Loan commission: 5% deducted once per disbursed loan · Merchant Plans: KSh 250 / 750 / 1,500
           (Monthly) &amp; Annual · Paid Spotlight / Promotional Deals: KSh 500/month each

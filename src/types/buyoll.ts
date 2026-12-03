@@ -125,6 +125,115 @@ export interface Product {
   attributes?: Record<string, string>;
   bonusGift?: string;
   aiInquiries?: AiInquiry[];
+  freeShipping?: FreeShippingConfig | null;
+  freeGift?: FreeGiftConfig | null;
+  campaigns?: ProductCampaignsConfig | null;
+  activeCampaign?: EffectiveCampaignState | null;
+  effectivePrice?: number;
+}
+
+export interface FreeShippingConfig {
+  enabled: boolean;
+  minOrderAmount?: number | null;
+  minQuantity?: number | null;
+  countries?: string[];
+  estimatedDays?: number | null;
+  standardShippingFee?: number | null;
+}
+
+export interface FreeGiftConfig {
+  enabled: boolean;
+  catalogGiftId?: string | null;
+  name: string;
+  imageUrl?: string | null;
+  stockLimit?: number | null;
+  claimedCount?: number;
+  startsAt?: string | null;
+  endsAt?: string | null;
+}
+
+export interface GiftCatalogItem {
+  id: string;
+  name: string;
+  imageUrl?: string | null;
+  active?: boolean;
+}
+
+export type CampaignType = 'black_friday' | 'cyber_monday';
+
+export interface ProductCampaignOffer {
+  enabled: boolean;
+  campaignPrice?: number | null;
+  discountPercent?: number | null;
+  stockLimit?: number | null;
+  soldCount?: number;
+}
+
+export interface ProductCampaignsConfig {
+  blackFriday?: ProductCampaignOffer | null;
+  cyberMonday?: ProductCampaignOffer | null;
+}
+
+export interface CampaignWindowConfig {
+  enabled: boolean;
+  label: string;
+  /** Recurring annual month-day start in MM-DD format (e.g. "11-24") */
+  startMonthDay: string;
+  /** Recurring annual month-day end in MM-DD format (e.g. "11-30") */
+  endMonthDay: string;
+}
+
+export interface CampaignSettings {
+  blackFriday: CampaignWindowConfig;
+  cyberMonday: CampaignWindowConfig;
+}
+
+export interface EffectiveCampaignState {
+  type: CampaignType;
+  label: string;
+  originalPrice: number;
+  campaignPrice: number;
+  discountPercent: number;
+  endsAt: number;
+  stockLimit?: number | null;
+  soldCount: number;
+  remainingStock?: number | null;
+}
+
+export interface OrderGiftAttachment {
+  giftId?: string | null;
+  name: string;
+  imageUrl?: string | null;
+}
+
+export interface OrderRecord {
+  id: string;
+  userId: string;
+  buyerName: string;
+  productId: number;
+  productName: string;
+  merchant: string;
+  till?: string;
+  quantity: number;
+  country: string;
+  payMethod: 'wallet' | 'mpesa';
+  code: string;
+  originalUnitPrice: number;
+  unitPrice: number;
+  itemSubtotal: number;
+  discountTotal: number;
+  campaignType?: CampaignType | null;
+  campaignLabel?: string | null;
+  shippingFee: number;
+  freeShippingApplied: boolean;
+  merchantShippingCost: number;
+  totalPaid: number;
+  merchantNetPayout: number;
+  giftIncluded?: OrderGiftAttachment | null;
+  status: 'paid' | 'pending_approval' | 'fulfilled' | 'declined';
+  idempotencyKey?: string;
+  createdAt: string;
+  fulfilledAt?: string;
 }
 
 export interface MyGroupEntry {
@@ -149,6 +258,14 @@ export interface PendingGroupPayment {
   st: 'pending' | 'approved' | 'declined';
   reason?: string;
   createdAt: string;
+  originalUnitPrice?: number;
+  effectiveUnitPrice?: number;
+  campaignType?: CampaignType | null;
+  giftIncluded?: OrderGiftAttachment | null;
+  freeShippingApplied?: boolean;
+  shippingFee?: number;
+  merchantShippingCost?: number;
+  country?: string;
 }
 
 export interface DepositItem {
@@ -309,6 +426,9 @@ export interface AppState {
   merchantPlans?: Record<string, { n: string; term: string; active: boolean; exp?: string; max: number }>;
   revenueLedger?: RevenueEntry[];
   settings?: UserSettings;
+  campaignSettings?: CampaignSettings;
+  giftCatalog?: GiftCatalogItem[];
+  orders?: OrderRecord[];
 }
 
 export interface UserSettings {

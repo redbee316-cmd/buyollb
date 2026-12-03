@@ -1,4 +1,15 @@
-import type { AiInquiry, AppState, Role, UserSettings } from '../types/buyoll';
+import type {
+  AiInquiry,
+  AppState,
+  CampaignSettings,
+  FreeGiftConfig,
+  FreeShippingConfig,
+  GiftCatalogItem,
+  OrderRecord,
+  ProductCampaignsConfig,
+  Role,
+  UserSettings,
+} from '../types/buyoll';
 
 let memoryToken: string | null = null;
 
@@ -393,6 +404,12 @@ export const api = {
       body: JSON.stringify({ dataUrl, filename }),
     }),
 
+  uploadGiftImage: (dataUrl: string, filename: string) =>
+    apiFetch<{ url: string }>('/api/upload-gift-image', {
+      method: 'POST',
+      body: JSON.stringify({ dataUrl, filename }),
+    }),
+
   createProduct: (payload: {
     n: string;
     cat: string;
@@ -404,11 +421,27 @@ export const api = {
     desc: string;
     img?: string;
     spotlightTier?: 'none' | 'featured' | 'promoted' | 'both';
+    freeShipping?: FreeShippingConfig | null;
+    freeGift?: FreeGiftConfig | null;
+    campaigns?: ProductCampaignsConfig | null;
   }) =>
     apiFetch<{ productId: number; state: AppState }>('/api/products', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  updateProductPromotions: (
+    pid: number,
+    payload: {
+      freeShipping?: FreeShippingConfig | null;
+      freeGift?: FreeGiftConfig | null;
+      campaigns?: ProductCampaignsConfig | null;
+    }
+  ) =>
+    apiFetch<{ state: AppState }>(`/api/products/${pid}/promotions`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }).then((r) => r.state),
 
   updateProductTill: (pid: number, till: string) =>
     apiFetch<{ state: AppState }>(`/api/products/${pid}/till`, {
@@ -421,6 +454,31 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ tier }),
     }).then((r) => r.state),
+
+  checkoutOrder: (
+    payload: {
+      productId: number;
+      quantity: number;
+      country: string;
+      payMethod: 'wallet' | 'mpesa';
+      code?: string;
+    },
+    idempotencyKey?: string
+  ) =>
+    apiFetch<{ order: OrderRecord; state: AppState }>('/api/orders/checkout', {
+      method: 'POST',
+      headers: { 'Idempotency-Key': idempotencyKey || createIdempotencyKey() },
+      body: JSON.stringify(payload),
+    }),
+
+  decideOrder: (orderId: string, action: 'approve' | 'decline' | 'fulfill') =>
+    apiFetch<{ order: OrderRecord; state: AppState }>(
+      `/api/orders/${encodeURIComponent(orderId)}/decide`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ action }),
+      }
+    ),
 
   joinGroup: (
     pid: number,
@@ -628,6 +686,15 @@ export const api = {
     apiFetch<{ state: AppState }>('/api/admin/settings', {
       method: 'PUT',
       body: JSON.stringify({ till, banner }),
+    }).then((r) => r.state),
+
+  adminSaveCampaigns: (payload: {
+    campaignSettings?: CampaignSettings;
+    giftCatalog?: GiftCatalogItem[];
+  }) =>
+    apiFetch<{ state: AppState }>('/api/admin/campaigns', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
     }).then((r) => r.state),
 
   getProductAiHistory: (pid: number) =>

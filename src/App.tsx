@@ -22,7 +22,19 @@ import {
   removePriceAlert,
   upsertPriceAlert,
 } from './utils/priceAlerts';
-import type { AppState, MyGroupEntry, Product, Tab, UserSettings } from './types/buyoll';
+import type { ProductPromosDraft } from './components/PromotionFormFields';
+import type {
+  AppState,
+  CampaignSettings,
+  FreeGiftConfig,
+  FreeShippingConfig,
+  GiftCatalogItem,
+  MyGroupEntry,
+  Product,
+  ProductCampaignsConfig,
+  Tab,
+  UserSettings,
+} from './types/buyoll';
 import { K, inst } from './utils/format';
 import { DEFAULT_USER_SETTINGS, loadGuestSettings, saveGuestSettings } from './utils/settings';
 
@@ -700,6 +712,9 @@ export default function App() {
       desc: string;
       img?: string;
       spotlightTier?: 'none' | 'featured' | 'promoted' | 'both';
+      freeShipping?: FreeShippingConfig | null;
+      freeGift?: FreeGiftConfig | null;
+      campaigns?: ProductCampaignsConfig | null;
     }): Promise<string | void> => {
       try {
         const res = await api.createProduct(data);
@@ -711,6 +726,83 @@ export default function App() {
         );
       } catch (err) {
         return err instanceof Error ? err.message : 'Upload failed';
+      }
+    },
+    [showToast, syncServerState]
+  );
+
+  const handleUpdateProductPromotions = useCallback(
+    async (pid: number, payload: ProductPromosDraft): Promise<string | void> => {
+      try {
+        const next = await api.updateProductPromotions(pid, payload);
+        syncServerState(next);
+        showToast('Shipping, gift & campaign settings saved');
+      } catch (err) {
+        return err instanceof Error ? err.message : 'Could not update promotions';
+      }
+    },
+    [showToast, syncServerState]
+  );
+
+  const handleCheckoutOrder = useCallback(
+    async (
+      payload: {
+        productId: number;
+        quantity: number;
+        country: string;
+        payMethod: 'wallet' | 'mpesa';
+        code?: string;
+      },
+      idempotencyKey?: string
+    ): Promise<string | void> => {
+      try {
+        const res = await api.checkoutOrder(payload, idempotencyKey);
+        syncServerState(res.state);
+        const giftMsg = res.order.giftIncluded
+          ? ` + Gift included: ${res.order.giftIncluded.name}`
+          : '';
+        showToast(
+          res.order.payMethod === 'wallet'
+            ? `Order ${res.order.code} confirmed (${K(res.order.totalPaid)})${giftMsg}`
+            : `Order ${res.order.code} sent to ${res.order.merchant} for confirmation${giftMsg}`
+        );
+      } catch (err) {
+        return err instanceof Error ? err.message : 'Checkout failed';
+      }
+    },
+    [showToast, syncServerState]
+  );
+
+  const handleDecideOrder = useCallback(
+    async (orderId: string, action: 'approve' | 'decline' | 'fulfill') => {
+      try {
+        const res = await api.decideOrder(orderId, action);
+        syncServerState(res.state);
+        showToast(
+          action === 'approve'
+            ? `Order ${res.order.code} approved & credited`
+            : action === 'decline'
+              ? `Order ${res.order.code} declined`
+              : `Order ${res.order.code} marked fulfilled`
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Order action failed');
+      }
+    },
+    [showToast, syncServerState]
+  );
+
+  const handleAdminSaveCampaigns = useCallback(
+    async (payload: {
+      campaignSettings?: CampaignSettings;
+      giftCatalog?: GiftCatalogItem[];
+    }) => {
+      try {
+        const next = await api.adminSaveCampaigns(payload);
+        syncServerState(next);
+        showToast('Seasonal campaigns & gift catalog updated');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not update campaigns');
       }
     },
     [showToast, syncServerState]
@@ -875,6 +967,7 @@ export default function App() {
             onRotateGroup={(pid, gn) => void handleRotateGroup(pid, gn)}
             onCopyLedger={handleCopyLedger}
             onOpenDeposit={() => setModal({ type: 'deposit' })}
+            onOpenCheckout={(pid) => setModal({ type: 'checkout', pid })}
             onOpenLoanModal={(lenderId, pid, gn) =>
               setModal({ type: 'loan', lenderId, pid, gn })
             }
@@ -923,6 +1016,8 @@ export default function App() {
               setModal({ type: 'upload' });
             }}
             onOpenPromote={(pid) => setModal({ type: 'promote', pid })}
+            onOpenEditPromos={(pid) => setModal({ type: 'editPromos', pid })}
+            onDecideOrder={(orderId, action) => void handleDecideOrder(orderId, action)}
             onToggleWishlist={(pid) => void handleToggleWishlist(pid)}
             onUpdateProductTill={(pid, till) => void handleUpdateProductTill(pid, till)}
             onDecideGroupPayment={(id, approve) => void handleDecideGroupPayment(id, approve)}
@@ -1023,6 +1118,7 @@ export default function App() {
                 })
                 .catch((e) => showToast(e instanceof Error ? e.message : 'Failed'))
             }
+            onSaveCampaigns={handleAdminSaveCampaigns}
             onToggleWishlist={(pid) => void handleToggleWishlist(pid)}
             settings={effectiveSettings}
             savingSettings={savingSettings}
@@ -1085,6 +1181,10 @@ export default function App() {
         onSubmitGroupPayment={handleSubmitGroupPayment}
         onSubmitLoan={handleSubmitLoan}
         onSubmitUpload={handleUploadProduct}
+        onSubmitProductPromos={handleUpdateProductPromotions}
+        onSubmitCheckout={handleCheckoutOrder}
+        campaignSettings={state.campaignSettings}
+        giftCatalog={state.giftCatalog}
         onSubmitSubscribe={handleSubscribe}
         onSubmitPromote={handlePromoteProduct}
         onConfirmDeclineDeposit={(id, reason) => void handleDecideDeposit(id, false, reason)}

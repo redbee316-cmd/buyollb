@@ -1,5 +1,9 @@
 import React from 'react';
 import { Bell, BellRing, HandCoins, Heart, HelpCircle, Search, Sparkles } from 'lucide-react';
+import {
+  evaluateFreeGift,
+  formatFreeShippingConditionNote,
+} from '../../shared/promotions';
 import { LN } from '../utils/defaults';
 import { MemberPaymentProgressChart } from './MemberPaymentProgressChart';
 import type { AppState, MyGroupEntry, Product, ProductGroup, Tab, UserSettings } from '../types/buyoll';
@@ -15,6 +19,8 @@ import {
 } from '../utils/format';
 import type { AuthModalMode } from './LoginView';
 import { BuyollProfileAuth } from './BuyollProfileAuth';
+import { CountdownText } from './CountdownText';
+import { GiftThumbnail } from './GiftThumbnail';
 import {
   MerchantInitial,
   PageTop,
@@ -57,6 +63,7 @@ interface MemberViewProps {
   onRotateGroup: (pid: number, gn: string) => void;
   onCopyLedger: (pid: number, gn: string) => void;
   onOpenDeposit: () => void;
+  onOpenCheckout?: (pid: number) => void;
   onOpenLoanModal: (lenderId: number, pid?: number, gn?: string) => void;
   onDecideLoan?: (id: number, approve: boolean) => void;
   onDirectDisburseLoan?: (
@@ -107,6 +114,7 @@ export const MemberView: React.FC<MemberViewProps> = ({
   onRotateGroup,
   onCopyLedger,
   onOpenDeposit,
+  onOpenCheckout,
   onOpenLoanModal,
   onDecideLoan,
   onDirectDisburseLoan,
@@ -132,6 +140,9 @@ export const MemberView: React.FC<MemberViewProps> = ({
 }) => {
   const { tab: t, view: v, sel } = state;
   const [groupQuery, setGroupQuery] = React.useState('');
+  const [promoFilter, setPromoFilter] = React.useState<
+    'all' | 'free_shipping' | 'black_friday' | 'cyber_monday'
+  >('all');
   const [rulesDraft, setRulesDraft] = React.useState('');
   const [editingRulesKey, setEditingRulesKey] = React.useState<string | null>(null);
   const [lenderTransferAmounts, setLenderTransferAmounts] = React.useState<Record<number, string>>({});
@@ -175,6 +186,7 @@ export const MemberView: React.FC<MemberViewProps> = ({
 
   const renderGroupCard = (p: Product, g: ProductGroup) => {
     const full = g.j >= g.c || g.r.length >= g.c;
+    const unitPrice = p.effectivePrice ?? p.p;
     return (
       <div key={g.n} className="card" style={{ margin: 0 }}>
         <div className="row sp">
@@ -185,7 +197,7 @@ export const MemberView: React.FC<MemberViewProps> = ({
           {g.c} member{g.c > 1 ? 's' : ''} max · {g.j} joined
         </div>
         <div className="price" style={{ fontSize: '20px', color: '#e62e04' }}>
-          {K(inst(p.p, g.c))}
+          {K(inst(unitPrice, g.c))}
           <span className="mu">/day</span>
         </div>
         <div className="mu">
@@ -203,10 +215,15 @@ export const MemberView: React.FC<MemberViewProps> = ({
   if (v === 'prod') {
     const p = prod(sel);
     if (!p) return null;
-    const discount = dc(p);
+    const camp = p.activeCampaign || null;
+    const displayPrice = camp ? camp.campaignPrice : (p.effectivePrice ?? p.p);
+    const strikePrice = camp ? p.p : p.o;
+    const discount = camp ? camp.discountPercent : dc(p);
+    const giftEval = evaluateFreeGift(p);
+    const shippingCondition = formatFreeShippingConditionNote(p.freeShipping);
     const saved = isWishlisted(p.id);
     const activeAlert = priceAlerts.find((a) => a.productId === p.id) || null;
-    const alertTriggered = Boolean(activeAlert && p.p <= activeAlert.targetPrice);
+    const alertTriggered = Boolean(activeAlert && displayPrice <= activeAlert.targetPrice);
     const returnTab: Tab = state.role && state.role !== 'member' ? 'wishlist' : 'home';
     return (
       <>
@@ -241,12 +258,34 @@ export const MemberView: React.FC<MemberViewProps> = ({
             </button>
           </div>
           <div>
+            {camp && (
+              <div
+                className="card row sp"
+                style={{
+                  background: '#18181b',
+                  color: '#fff',
+                  borderColor: '#27272a',
+                  margin: '0 0 8px',
+                  padding: '8px 12px',
+                }}
+              >
+                <div>
+                  <span style={{ color: '#ffd000', fontWeight: 800 }}>
+                    {camp.type === 'black_friday' ? '🖤' : '💻'} {camp.label}
+                  </span>{' '}
+                  <span className="bd r">-{camp.discountPercent}% OFF</span>
+                </div>
+                <span style={{ fontSize: '12px', color: '#e4e4e7' }}>
+                  ⏳ <CountdownText endsAt={camp.endsAt} />
+                </span>
+              </div>
+            )}
             <div className="row sp" style={{ flexWrap: 'wrap', gap: '8px' }}>
               <div>
                 <span className="price" style={{ fontSize: '28px' }}>
-                  {K(p.p)}
+                  {K(displayPrice)}
                 </span>
-                <span className="old">{K(p.o)}</span>{' '}
+                {strikePrice > displayPrice && <span className="old">{K(strikePrice)}</span>}{' '}
                 {discount > 0 && <span className="bd r">-{discount}% OFF</span>}
               </div>
               <div className="row" style={{ flexWrap: 'wrap', gap: '6px' }}>
@@ -325,6 +364,70 @@ export const MemberView: React.FC<MemberViewProps> = ({
               {p.cat} · {p.stock} in stock
             </p>
             <p style={{ margin: '8px 0' }}>{p.desc}</p>
+
+            {camp && camp.stockLimit !== null && (
+              <div className="card" style={{ margin: '6px 0', padding: '8px 12px', background: '#fff7ed', borderColor: '#fed7aa' }}>
+                <div className="row sp" style={{ fontSize: '12px' }}>
+                  <b>🔥 Limited {camp.label} Stock</b>
+                  <span>{camp.remainingStock} of {camp.stockLimit} left</span>
+                </div>
+                <div style={{ height: '6px', borderRadius: '999px', background: '#fed7aa', marginTop: '5px', overflow: 'hidden' }}>
+                  <div
+                    style={{
+                      width: `${Math.min(100, Math.round((camp.soldCount / Math.max(1, camp.stockLimit ?? 1)) * 100))}%`,
+                      height: '100%',
+                      background: '#e62e04',
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {p.freeShipping?.enabled && (
+              <div className="card" style={{ margin: '6px 0', background: '#f0fdf4', borderColor: '#bbf7d0' }}>
+                <b style={{ color: '#166534' }}>🚚 Free Shipping Eligible</b>
+                <div className="mu" style={{ color: '#15803d', marginTop: '2px' }}>
+                  {shippingCondition || 'All East Africa orders'}
+                  {p.freeShipping.standardShippingFee && p.freeShipping.minOrderAmount
+                    ? ` · Standard shipping ${K(p.freeShipping.standardShippingFee)} below threshold`
+                    : ''}
+                </div>
+              </div>
+            )}
+
+            {giftEval.available && giftEval.gift && (
+              <div className="card row" style={{ margin: '6px 0', background: '#fffbeb', borderColor: '#fde68a' }}>
+                <GiftThumbnail src={giftEval.gift.imageUrl} alt={giftEval.gift.name} size={42} />
+                <div>
+                  <b style={{ color: '#92400e' }}>🎁 Free Gift Included: {giftEval.gift.name}</b>
+                  <div className="mu" style={{ color: '#b45309' }}>
+                    {giftEval.remainingStock !== null
+                      ? `${giftEval.remainingStock} gifts remaining while stocks last`
+                      : 'Included automatically with eligible purchase'}
+                    {p.freeGift?.endsAt ? ` · Ends ${p.freeGift.endsAt}` : ''}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {onOpenCheckout && p.stock > 0 && (
+              <button
+                type="button"
+                className="btn y bl"
+                style={{ margin: '8px 0' }}
+                onClick={() => {
+                  if (!state.role) {
+                    onRequireAuth('member-login', 'Log in or register to buy directly or join a group');
+                    return;
+                  }
+                  onOpenCheckout(p.id);
+                }}
+              >
+                🛍️ Buy Now — {K(displayPrice)}
+                {p.freeShipping?.enabled && !p.freeShipping.minOrderAmount ? ' (Free Shipping)' : ''}
+              </button>
+            )}
+
             <div className="card row">
               <MerchantInitial name={p.m} />
               <div>
@@ -355,7 +458,7 @@ export const MemberView: React.FC<MemberViewProps> = ({
     const p = prod(pid);
     const g = grp(pid, gn);
     if (!p || !g) return null;
-    const daily = inst(p.p, g.c);
+    const daily = inst(p.effectivePrice ?? p.p, g.c);
     const isLenderReadOnly = state.role === 'lender';
     const modMember = g.r.find((x) => x.mod) || g.r[0];
     const im = !isLenderReadOnly && (state.role === 'admin' || Boolean(modMember?.me));
@@ -1547,6 +1650,48 @@ export const MemberView: React.FC<MemberViewProps> = ({
           onOpenTrack={(pid, gn) => onGo('groups', 'track', `${pid}:${gn}`)}
           onOpenPayModal={onOpenGroupPayModal}
         />
+        {(state.orders || []).length > 0 && (
+          <div className="card" style={{ marginTop: '12px' }}>
+            <h3 style={{ marginBottom: '8px' }}>📦 My Direct Orders &amp; Receipts ({(state.orders || []).length})</h3>
+            {(state.orders || []).map((ord) => (
+              <div
+                key={ord.id}
+                className="card"
+                style={{ margin: '6px 0', background: '#fafafa' }}
+              >
+                <div className="row sp" style={{ flexWrap: 'wrap', gap: '6px' }}>
+                  <b>
+                    {ord.productName} × {ord.quantity}
+                  </b>
+                  <span
+                    className={`bd ${
+                      ord.status === 'declined'
+                        ? 'r'
+                        : ord.status === 'pending_approval'
+                          ? 'p'
+                          : ''
+                    }`}
+                  >
+                    {ord.status.replace('_', ' ')}
+                  </span>
+                </div>
+                <div className="mu" style={{ marginTop: '3px' }}>
+                  Receipt: <b>{ord.code}</b> · {ord.merchant} · {ord.country}
+                  <br />
+                  Items: <b>{K(ord.itemSubtotal)}</b> · Shipping:{' '}
+                  <b>{ord.freeShippingApplied ? 'Free Shipping (KSh 0)' : K(ord.shippingFee)}</b> ·
+                  Total: <b>{K(ord.totalPaid)}</b>
+                </div>
+                {ord.giftIncluded && (
+                  <div className="row" style={{ marginTop: '6px', gap: '6px' }}>
+                    <GiftThumbnail src={ord.giftIncluded.imageUrl} alt={ord.giftIncluded.name} size={24} />
+                    <span className="bd p">🎁 Gift included: {ord.giftIncluded.name}</span>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
         <div className="ban row" style={{ padding: '12px', marginTop: '12px' }}>
           🎁{' '}
           <div>
@@ -1593,11 +1738,16 @@ export const MemberView: React.FC<MemberViewProps> = ({
   const promotedProducts = visibleCatalog.filter(
     (p) => (state.promo || []).includes(p.id) || Boolean(p.promoted)
   );
+  const activeCampaignProducts = visibleCatalog.filter((p) => Boolean(p.activeCampaign));
   const filteredProducts = visibleCatalog
     .filter(
       (p) =>
         (state.mf === 'All' || p.m === state.mf) &&
         (state.cf === 'All' || p.cat === state.cf) &&
+        (promoFilter === 'all' ||
+          (promoFilter === 'free_shipping' && Boolean(p.freeShipping?.enabled)) ||
+          (promoFilter === 'black_friday' && p.activeCampaign?.type === 'black_friday') ||
+          (promoFilter === 'cyber_monday' && p.activeCampaign?.type === 'cyber_monday')) &&
         `${p.n} ${p.m} ${p.cat} ${p.loc}`.toLowerCase().includes(lq)
     )
     .sort((a, b) => {
@@ -1831,6 +1981,115 @@ export const MemberView: React.FC<MemberViewProps> = ({
         </select>
       </div>
 
+      {/* Additive Seasonal & Free Shipping Filters */}
+      <div className="row" style={{ margin: '0 0 10px', flexWrap: 'wrap', gap: '6px' }}>
+        <button
+          type="button"
+          className={`btn sm ${promoFilter === 'all' ? 'y' : 'o'}`}
+          onClick={() => setPromoFilter('all')}
+        >
+          All Deals
+        </button>
+        <button
+          type="button"
+          className={`btn sm ${promoFilter === 'free_shipping' ? 'y' : 'o'}`}
+          onClick={() =>
+            setPromoFilter((prev) => (prev === 'free_shipping' ? 'all' : 'free_shipping'))
+          }
+        >
+          🚚 Free shipping
+        </button>
+        <button
+          type="button"
+          className={`btn sm ${promoFilter === 'black_friday' ? '' : 'o'}`}
+          style={
+            promoFilter === 'black_friday'
+              ? { background: '#18181b', color: '#ffd000' }
+              : undefined
+          }
+          onClick={() =>
+            setPromoFilter((prev) => (prev === 'black_friday' ? 'all' : 'black_friday'))
+          }
+        >
+          🖤 Black Friday
+        </button>
+        <button
+          type="button"
+          className={`btn sm ${promoFilter === 'cyber_monday' ? '' : 'o'}`}
+          style={
+            promoFilter === 'cyber_monday'
+              ? { background: '#18181b', color: '#ffd000' }
+              : undefined
+          }
+          onClick={() =>
+            setPromoFilter((prev) => (prev === 'cyber_monday' ? 'all' : 'cyber_monday'))
+          }
+        >
+          💻 Cyber Monday
+        </button>
+      </div>
+
+      {/* Seasonal Campaign Strip (renders only when active campaign products exist) */}
+      {activeCampaignProducts.length > 0 && (
+        <div
+          className="card"
+          style={{
+            background: '#18181b',
+            color: '#fff',
+            borderColor: '#27272a',
+            margin: '0 0 12px',
+          }}
+        >
+          <div className="row sp" style={{ flexWrap: 'wrap', gap: '8px', marginBottom: '6px' }}>
+            <div>
+              <b style={{ color: '#ffd000', fontSize: '14px' }}>
+                ⚡ {activeCampaignProducts[0].activeCampaign?.label} Deals Live Now
+              </b>
+              <div className="mu" style={{ color: '#d4d4d8' }}>
+                {activeCampaignProducts.length} product(s) with limited-time campaign pricing
+              </div>
+            </div>
+            {activeCampaignProducts[0].activeCampaign && (
+              <span className="bd" style={{ background: '#27272a', color: '#ffd000' }}>
+                ⏳ <CountdownText endsAt={activeCampaignProducts[0].activeCampaign.endsAt} />
+              </span>
+            )}
+          </div>
+          <div className="row" style={{ overflowX: 'auto', gap: '8px' }}>
+            {activeCampaignProducts.slice(0, 6).map((cp) => (
+              <div
+                key={`camp-strip-${cp.id}`}
+                onClick={() => onGo('home', 'prod', cp.id)}
+                style={{
+                  minWidth: '170px',
+                  background: '#27272a',
+                  borderRadius: '10px',
+                  padding: '8px',
+                  cursor: 'pointer',
+                }}
+              >
+                <div style={{ fontSize: '12px', fontWeight: 700, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  {cp.n}
+                </div>
+                <div className="row" style={{ gap: '6px', marginTop: '2px' }}>
+                  <b style={{ color: '#ffd000', fontSize: '13px' }}>
+                    {K(cp.activeCampaign!.campaignPrice)}
+                  </b>
+                  <span style={{ textDecoration: 'line-through', fontSize: '11px', color: '#a1a1aa' }}>
+                    {K(cp.p)}
+                  </span>
+                </div>
+                {cp.activeCampaign!.stockLimit !== null && (
+                  <div style={{ fontSize: '10px', color: '#fca5a5', marginTop: '2px' }}>
+                    {cp.activeCampaign!.remainingStock} left at deal price
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       <div className="row sp">
         <h3>Latest announcements</h3>
         <span className="mu">{merchants.length} merchants</span>
@@ -1839,9 +2098,15 @@ export const MemberView: React.FC<MemberViewProps> = ({
       <div className="pg" id="pf" style={{ marginTop: '8px' }}>
         {filteredProducts.length ? (
           filteredProducts.map((p) => {
-            const discount = dc(p);
+            const camp = p.activeCampaign || null;
+            const displayPrice = camp ? camp.campaignPrice : (p.effectivePrice ?? p.p);
+            const strikePrice = camp ? p.p : p.o;
+            const discount = camp ? camp.discountPercent : dc(p);
             const openCount = p.g.filter((g) => g.j < g.c).length;
             const saved = isWishlisted(p.id);
+            const giftEval = evaluateFreeGift(p);
+            const shipCond = formatFreeShippingConditionNote(p.freeShipping);
+
             return (
               <div key={p.id} className="pc" onClick={() => onGo('home', 'prod', p.id)}>
                 <div className="ph">
@@ -1863,7 +2128,13 @@ export const MemberView: React.FC<MemberViewProps> = ({
                       🔥
                     </span>
                   )}
-                  {discount > 0 && <span className="bg">-{discount}%</span>}
+                  {camp ? (
+                    <span className="bg" style={{ background: '#18181b', color: '#ffd000' }}>
+                      {camp.label} -{camp.discountPercent}%
+                    </span>
+                  ) : (
+                    discount > 0 && <span className="bg">-{discount}%</span>
+                  )}
                   <button
                     type="button"
                     aria-label={saved ? `Remove ${p.n} from Wishlist` : `Save ${p.n} to Wishlist`}
@@ -1898,17 +2169,30 @@ export const MemberView: React.FC<MemberViewProps> = ({
                     />
                   </button>
                 </div>
-                <div className="bd2">
+                <div className="bd2" style={{ flex: 1 }}>
                   <div className="nm">{p.n}</div>
                   <div>
                     <span className="price" style={{ fontSize: '18px' }}>
-                      {K(p.p)}
+                      {K(displayPrice)}
                     </span>
-                    <span className="old">{K(p.o)}</span>
+                    {strikePrice > displayPrice && <span className="old">{K(strikePrice)}</span>}
                   </div>
+                  {camp && (
+                    <div className="mu" style={{ color: '#18181b', fontWeight: 700, fontSize: '11px' }}>
+                      ⏳ <CountdownText endsAt={camp.endsAt} />
+                    </div>
+                  )}
                   <div className="mu" style={{ color: '#e62e04', fontWeight: 700 }}>
-                    from {K(Math.ceil(p.p / 100))}/day · {openCount} groups open
+                    from {K(Math.ceil(displayPrice / 100))}/day · {openCount} groups open
                   </div>
+                  {p.freeShipping?.enabled && (
+                    <div>
+                      <span className="bd" style={{ fontSize: '10.5px', padding: '2px 6px' }}>
+                        🚚 Free Shipping
+                        {p.freeShipping.minOrderAmount ? ` · ${shipCond}` : ''}
+                      </span>
+                    </div>
+                  )}
                   <div className="mu">
                     🏪 {p.m}
                     <br />
@@ -1916,50 +2200,88 @@ export const MemberView: React.FC<MemberViewProps> = ({
                   </div>
                   <div
                     style={{
-                      marginTop: '8px',
+                      marginTop: 'auto',
                       paddingTop: '8px',
                       borderTop: '1px solid #f1f1f1',
-                      display: 'grid',
-                      gridTemplateColumns: '1fr 1fr',
+                      display: 'flex',
+                      flexDirection: 'column',
                       gap: '6px',
                     }}
                   >
-                    <button
-                      type="button"
-                      className="btn o sm"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onOpenOnboarding(p.id);
-                      }}
+                    {giftEval.available && giftEval.gift && (
+                      <div
+                        className="row"
+                        style={{
+                          gap: '6px',
+                          background: '#fffbeb',
+                          border: '1px solid #fde68a',
+                          borderRadius: '8px',
+                          padding: '4px 6px',
+                          fontSize: '11px',
+                          color: '#92400e',
+                        }}
+                      >
+                        <GiftThumbnail
+                          src={giftEval.gift.imageUrl}
+                          alt={giftEval.gift.name}
+                          size={22}
+                        />
+                        <span
+                          style={{
+                            fontWeight: 700,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          🎁 Free: {giftEval.gift.name}
+                        </span>
+                      </div>
+                    )}
+                    <div
                       style={{
-                        borderColor: '#e2e8f0',
-                        background: '#f8fafc',
-                        color: '#334155',
-                        fontSize: '11.5px',
-                        fontWeight: 700,
-                        padding: '6px 8px',
+                        display: 'grid',
+                        gridTemplateColumns: '1fr 1fr',
+                        gap: '6px',
                       }}
                     >
-                      <HelpCircle size={13} /> Guide
-                    </button>
-                    <button
-                      type="button"
-                      className="btn o sm"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onOpenProductAI(p.id);
-                      }}
-                      style={{
-                        borderColor: '#fed7aa',
-                        background: '#fff7ed',
-                        color: '#c2410c',
-                        fontSize: '11.5px',
-                        fontWeight: 700,
-                        padding: '6px 8px',
-                      }}
-                    >
-                      <Sparkles size={13} /> Buyoll.AI
-                    </button>
+                      <button
+                        type="button"
+                        className="btn o sm"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenOnboarding(p.id);
+                        }}
+                        style={{
+                          borderColor: '#e2e8f0',
+                          background: '#f8fafc',
+                          color: '#334155',
+                          fontSize: '11.5px',
+                          fontWeight: 700,
+                          padding: '6px 8px',
+                        }}
+                      >
+                        <HelpCircle size={13} /> Guide
+                      </button>
+                      <button
+                        type="button"
+                        className="btn o sm"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenProductAI(p.id);
+                        }}
+                        style={{
+                          borderColor: '#fed7aa',
+                          background: '#fff7ed',
+                          color: '#c2410c',
+                          fontSize: '11.5px',
+                          fontWeight: 700,
+                          padding: '6px 8px',
+                        }}
+                      >
+                        <Sparkles size={13} /> Buyoll.AI
+                      </button>
+                    </div>
                   </div>
                 </div>
               </div>

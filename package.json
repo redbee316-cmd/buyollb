@@ -12,7 +12,9 @@
     "start": "tsx server.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "migrate": "tsx server/migrate.ts",
+    "test": "tsx --test server/promotions.test.ts"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",

@@ -48,7 +48,7 @@ const SIGNUP_ROLE_COPY: Record<
     hint: 'Register to save products to your Wishlist, access your private wallet, and join groups.',
     ovTitle: 'Hello, Shopper!',
     ovText:
-      'Browsing the Shop is open to everyone. Register to save products to your personalized Wishlist, access your private wallet, and join groups.',
+      'Buyoll a Social, Fintech and Marketplace platform, we connects shoppers (Members), merchants, and lenders across East Africa, enabling product discovery, group purchase, Lipa Mdogomdogo groups, flexible instalment payments, merchant-sponsored promotions, and lender earning extra income.',
     Icon: User,
   },
   merchant: {

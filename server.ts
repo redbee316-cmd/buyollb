@@ -5,14 +5,31 @@ import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
-import type { AiInquiry, GroupMember, Product, Role } from './src/types/buyoll.ts';
+import type {
+  AiInquiry,
+  CampaignSettings,
+  GiftCatalogItem,
+  GroupMember,
+  Product,
+  Role,
+} from './src/types/buyoll.ts';
 import { askProductAdvisor } from './server/gemini.ts';
+import { CheckoutError, executeDirectOrderCheckout, executeOrderDecision } from './server/checkout.ts';
 import { DisbursementError, executeDirectLoanDisbursement } from './server/disbursement.ts';
+import {
+  DEFAULT_CAMPAIGN_SETTINGS,
+  DEFAULT_GIFT_CATALOG,
+  getEffectiveProductPrice,
+  isValidMonthDay,
+  resolveProductCampaignPricing,
+  validateAndNormalizeProductOptions,
+} from './shared/promotions.ts';
 import {
   AUTH_MAX_USERNAME,
   AUTH_MIN_PASSWORD,
   AUTH_MIN_USERNAME,
   BM,
+  GIFT_UPLOADS_DIR,
   K,
   ME,
   PL,
@@ -1325,6 +1342,78 @@ async function startServer() {
     }
   );
 
+  // ---------- FREE GIFT IMAGE UPLOAD (JPG/PNG/WEBP <= 2MB + MAGIC BYTES) ----------
+
+  app.post(
+    '/api/upload-gift-image',
+    requireAuth,
+    requireRole('merchant', 'admin'),
+    (req: AuthedRequest, res) => {
+      const dataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl : '';
+      const match = dataUrl.match(/^data:(image\/(?:png|jpeg|jpg|webp));base64,([A-Za-z0-9+/=]+)$/);
+      if (!match) {
+        res.status(400).json({ error: 'Invalid image format. Use JPG, PNG, or WebP only.' });
+        return;
+      }
+
+      const mime = match[1];
+      const extMap: Record<string, string> = {
+        'image/png': 'png',
+        'image/jpeg': 'jpg',
+        'image/jpg': 'jpg',
+        'image/webp': 'webp',
+      };
+      const ext = extMap[mime];
+      if (!ext) {
+        res.status(400).json({ error: 'Unsupported gift image type. Use JPG, PNG, or WebP.' });
+        return;
+      }
+
+      const buffer = Buffer.from(match[2], 'base64');
+      if (buffer.length === 0 || buffer.length > 2 * 1024 * 1024) {
+        res.status(400).json({ error: 'Gift image size must be 2 MB or smaller.' });
+        return;
+      }
+
+      const isPng =
+        buffer.length >= 8 &&
+        buffer[0] === 0x89 &&
+        buffer[1] === 0x50 &&
+        buffer[2] === 0x4e &&
+        buffer[3] === 0x47;
+      const isJpg =
+        buffer.length >= 3 &&
+        buffer[0] === 0xff &&
+        buffer[1] === 0xd8 &&
+        buffer[2] === 0xff;
+      const isWebp =
+        buffer.length >= 12 &&
+        buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+        buffer.subarray(8, 12).toString('ascii') === 'WEBP';
+
+      const validMagic =
+        (ext === 'png' && isPng) ||
+        (ext === 'jpg' && isJpg) ||
+        (ext === 'webp' && isWebp);
+
+      if (!validMagic) {
+        res.status(400).json({ error: 'File content does not match a valid JPG, PNG, or WebP image.' });
+        return;
+      }
+
+      ensureDirs();
+      const safeFilename = `${crypto.randomUUID()}.${ext}`;
+      const resolvedPath = path.resolve(GIFT_UPLOADS_DIR, safeFilename);
+      if (!resolvedPath.startsWith(GIFT_UPLOADS_DIR + path.sep)) {
+        res.status(400).json({ error: 'Invalid file path' });
+        return;
+      }
+
+      fs.writeFileSync(resolvedPath, buffer);
+      res.json({ url: `/uploads/gifts/${safeFilename}` });
+    }
+  );
+
   // ---------- PRODUCTS ----------
 
   app.post(
@@ -1402,6 +1491,27 @@ async function startServer() {
       const wantsFeat = validSpotlight === 'featured' || validSpotlight === 'both';
       const wantsPromo = validSpotlight === 'promoted' || validSpotlight === 'both';
 
+      const hasPromoInput =
+        req.body?.freeShipping !== undefined ||
+        req.body?.freeGift !== undefined ||
+        req.body?.campaigns !== undefined;
+      const optRes = hasPromoInput
+        ? validateAndNormalizeProductOptions(
+            p,
+            {
+              freeShipping: req.body?.freeShipping,
+              freeGift: req.body?.freeGift,
+              campaigns: req.body?.campaigns,
+            },
+            db.campaignSettings || DEFAULT_CAMPAIGN_SETTINGS,
+            db.giftCatalog || DEFAULT_GIFT_CATALOG
+          )
+        : {};
+      if (optRes.error) {
+        res.status(400).json({ error: optRes.error });
+        return;
+      }
+
       const newProduct: Product = {
         id: newProductId,
         n,
@@ -1420,6 +1530,9 @@ async function startServer() {
         promoted: wantsPromo || undefined,
         featuredUntil: wantsFeat ? expiresAt : undefined,
         promotedUntil: wantsPromo ? expiresAt : undefined,
+        ...(optRes.freeShipping !== undefined ? { freeShipping: optRes.freeShipping } : {}),
+        ...(optRes.freeGift !== undefined ? { freeGift: optRes.freeGift } : {}),
+        ...(optRes.campaigns !== undefined ? { campaigns: optRes.campaigns } : {}),
         g: buildGroupsList(),
       };
 
@@ -1471,7 +1584,65 @@ async function startServer() {
 
       db.products.unshift(newProduct);
       saveDb();
+      broadcastRealtimeUpdate('product_created', { productId: newProduct.id });
       res.json({ productId: newProduct.id, state: buildClientState(db, session) });
+    }
+  );
+
+  // Optional Free Shipping, Free Gift & Black Friday / Cyber Monday settings per product
+  app.patch(
+    '/api/products/:id/promotions',
+    requireAuth,
+    requireRole('merchant', 'admin'),
+    (req: AuthedRequest, res) => {
+      const db = getDb();
+      const session = req.session!;
+      const pid = Number(req.params.id);
+      const product = db.products.find((p) => p.id === pid);
+      if (!product) {
+        res.status(404).json({ error: 'Product not found' });
+        return;
+      }
+
+      if (session.role === 'merchant') {
+        const merchantName = session.merchantName || session.name;
+        if (product.m !== merchantName) {
+          res.status(403).json({ error: 'You can only configure offers for your own products.' });
+          return;
+        }
+      }
+
+      const optRes = validateAndNormalizeProductOptions(
+        product.p,
+        {
+          freeShipping: req.body?.freeShipping,
+          freeGift: req.body?.freeGift,
+          campaigns: req.body?.campaigns,
+        },
+        db.campaignSettings || DEFAULT_CAMPAIGN_SETTINGS,
+        db.giftCatalog || DEFAULT_GIFT_CATALOG,
+        Date.now(),
+        product
+      );
+
+      if (optRes.error) {
+        res.status(400).json({ error: optRes.error });
+        return;
+      }
+
+      if (optRes.freeShipping !== undefined) {
+        product.freeShipping = optRes.freeShipping;
+      }
+      if (optRes.freeGift !== undefined) {
+        product.freeGift = optRes.freeGift;
+      }
+      if (optRes.campaigns !== undefined) {
+        product.campaigns = optRes.campaigns;
+      }
+
+      saveDb();
+      broadcastRealtimeUpdate('product_updated', { productId: product.id });
+      res.json({ state: buildClientState(db, session) });
     }
   );
 
@@ -2251,7 +2422,10 @@ async function startServer() {
       return;
     }
 
-    const daily = inst(product.p, group.c);
+    const campaignSettings = db.campaignSettings || DEFAULT_CAMPAIGN_SETTINGS;
+    const activeCampaign = resolveProductCampaignPricing(product, campaignSettings);
+    const effectiveUnitPrice = getEffectiveProductPrice(product, campaignSettings);
+    const daily = inst(effectiveUnitPrice, group.c);
     if (!Number.isFinite(amount) || amount < daily) {
       res.status(400).json({ error: `Minimum daily payment is ${K(daily)}` });
       return;
@@ -2328,6 +2502,9 @@ async function startServer() {
         code: walletCode,
         amount,
         dailyAmount: daily,
+        originalUnitPrice: product.p,
+        effectiveUnitPrice,
+        campaignType: activeCampaign?.type || null,
         daysCount,
         st: 'approved',
         createdAt: 'Just now',
@@ -2407,6 +2584,9 @@ async function startServer() {
       code: rawCode,
       amount,
       dailyAmount: daily,
+      originalUnitPrice: product.p,
+      effectiveUnitPrice,
+      campaignType: activeCampaign?.type || null,
       daysCount,
       st: 'pending',
       createdAt: 'Just now',
@@ -2440,6 +2620,78 @@ async function startServer() {
     saveDb();
     res.json({ state: buildClientState(db, session) });
   });
+
+  // ---------- DIRECT CHECKOUT ORDERS (SERVER-COMPUTED SHIPPING, GIFTS & CAMPAIGNS) ----------
+
+  app.post(
+    '/api/orders/checkout',
+    requireAuth,
+    requireRole('member'),
+    (req: AuthedRequest, res) => {
+      const db = getDb();
+      const session = req.session!;
+      const rawIdem =
+        typeof req.headers['idempotency-key'] === 'string'
+          ? req.headers['idempotency-key']
+          : typeof req.body?.idempotencyKey === 'string'
+            ? req.body.idempotencyKey
+            : undefined;
+      try {
+        const result = executeDirectOrderCheckout(db, {
+          userId: session.userId,
+          buyerName: session.name,
+          productId: Number(req.body?.productId),
+          quantity: Number(req.body?.quantity) || 1,
+          country: typeof req.body?.country === 'string' ? req.body.country : 'Kenya',
+          payMethod: req.body?.payMethod === 'mpesa' ? 'mpesa' : 'wallet',
+          code: typeof req.body?.code === 'string' ? req.body.code : '',
+          idempotencyKey: rawIdem,
+        });
+        if (!result.idempotentReplay) {
+          broadcastRealtimeUpdate('order_created', { orderId: result.order.id });
+        }
+        res.json({ order: result.order, state: buildClientState(db, session) });
+      } catch (err) {
+        if (err instanceof CheckoutError) {
+          res.status(err.status).json({ error: err.message });
+          return;
+        }
+        throw err;
+      }
+    }
+  );
+
+  app.post(
+    '/api/orders/:id/decide',
+    requireAuth,
+    requireRole('merchant', 'admin'),
+    (req: AuthedRequest, res) => {
+      const db = getDb();
+      const session = req.session!;
+      const action = req.body?.action;
+      if (action !== 'approve' && action !== 'decline' && action !== 'fulfill') {
+        res.status(400).json({ error: 'Choose approve, decline, or fulfill.' });
+        return;
+      }
+      try {
+        const order = executeOrderDecision(db, {
+          orderId: String(req.params.id),
+          action,
+          actorRole: session.role,
+          actorMerchantName: session.merchantName || session.name,
+          actorUserId: session.userId,
+        });
+        broadcastRealtimeUpdate('order_updated', { orderId: order.id });
+        res.json({ order, state: buildClientState(db, session) });
+      } catch (err) {
+        if (err instanceof CheckoutError) {
+          res.status(err.status).json({ error: err.message });
+          return;
+        }
+        throw err;
+      }
+    }
+  );
 
   // Explicitly block borrowed loan withdrawals
   app.post('/api/wallet/withdraw', requireAuth, (_req, res) => {
@@ -3618,6 +3870,84 @@ async function startServer() {
       if (till) db.till = till;
       if (banner) db.banner = banner;
       saveDb();
+      res.json({ state: buildClientState(db, req.session!) });
+    }
+  );
+
+  // Annually reusable campaign date configuration (Black Friday & Cyber Monday) + Gift Catalog
+  app.put(
+    '/api/admin/campaigns',
+    requireAuth,
+    requireRole('admin'),
+    (req: AuthedRequest, res) => {
+      const db = getDb();
+      const current = db.campaignSettings || DEFAULT_CAMPAIGN_SETTINGS;
+      const bodySettings = req.body?.campaignSettings as Partial<CampaignSettings> | undefined;
+
+      if (bodySettings) {
+        const validateWindow = (
+          incoming: CampaignSettings['blackFriday'] | undefined,
+          fallback: CampaignSettings['blackFriday'],
+          name: string
+        ): { error?: string; value?: CampaignSettings['blackFriday'] } => {
+          if (!incoming) return { value: fallback };
+          const start = (incoming.startMonthDay || '').trim();
+          const end = (incoming.endMonthDay || '').trim();
+          if (!isValidMonthDay(start) || !isValidMonthDay(end)) {
+            return { error: `${name} dates must use MM-DD format (e.g., 11-24 and 11-30).` };
+          }
+          const label = (incoming.label || fallback.label).trim().slice(0, 40) || fallback.label;
+          return {
+            value: {
+              enabled: Boolean(incoming.enabled),
+              label,
+              startMonthDay: start,
+              endMonthDay: end,
+            },
+          };
+        };
+
+        const bf = validateWindow(bodySettings.blackFriday, current.blackFriday, 'Black Friday');
+        if (bf.error) {
+          res.status(400).json({ error: bf.error });
+          return;
+        }
+        const cm = validateWindow(bodySettings.cyberMonday, current.cyberMonday, 'Cyber Monday');
+        if (cm.error) {
+          res.status(400).json({ error: cm.error });
+          return;
+        }
+        db.campaignSettings = {
+          blackFriday: bf.value!,
+          cyberMonday: cm.value!,
+        };
+      }
+
+      if (Array.isArray(req.body?.giftCatalog)) {
+        const normalizedCatalog: GiftCatalogItem[] = [];
+        for (const rawItem of req.body.giftCatalog as GiftCatalogItem[]) {
+          const gName = typeof rawItem?.name === 'string' ? rawItem.name.trim() : '';
+          if (gName.length < 2 || gName.length > 80) {
+            res.status(400).json({ error: 'Each catalog gift name must be 2–80 characters.' });
+            return;
+          }
+          const rawId =
+            typeof rawItem?.id === 'string' && rawItem.id.trim()
+              ? rawItem.id.trim().replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 48)
+              : `gift-${crypto.randomUUID().slice(0, 8)}`;
+          const rawImg = typeof rawItem?.imageUrl === 'string' ? rawItem.imageUrl.trim() : '';
+          normalizedCatalog.push({
+            id: rawId,
+            name: gName,
+            imageUrl: rawImg.startsWith('/uploads/') ? rawImg : null,
+            active: rawItem.active !== false,
+          });
+        }
+        db.giftCatalog = normalizedCatalog;
+      }
+
+      saveDb();
+      broadcastRealtimeUpdate('campaigns_updated');
       res.json({ state: buildClientState(db, req.session!) });
     }
   );

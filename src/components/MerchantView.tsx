@@ -16,6 +16,8 @@ interface MerchantViewProps {
   onOpenSubscribe: () => void;
   onOpenUpload: () => void;
   onOpenPromote: (pid: number) => void;
+  onOpenEditPromos?: (pid: number) => void;
+  onDecideOrder?: (orderId: string, action: 'approve' | 'decline' | 'fulfill') => Promise<void> | void;
   onToggleWishlist: (pid: number) => void;
   onUpdateProductTill: (pid: number, till: string) => void;
   onDecideGroupPayment: (paymentId: number, approve: boolean) => void;
@@ -41,6 +43,8 @@ export const MerchantView: React.FC<MerchantViewProps> = ({
   onOpenSubscribe,
   onOpenUpload,
   onOpenPromote,
+  onOpenEditPromos,
+  onDecideOrder,
   onToggleWishlist,
   onUpdateProductTill,
   onDecideGroupPayment,
@@ -201,10 +205,21 @@ export const MerchantView: React.FC<MerchantViewProps> = ({
             <div className="mu">
               Till/Paybill: <b>{p.till}</b>
             </div>
-            {(isFeatured || isPromoted) && (
+            {(isFeatured ||
+              isPromoted ||
+              p.freeShipping?.enabled ||
+              p.freeGift?.enabled ||
+              p.activeCampaign) && (
               <div className="row" style={{ marginTop: '4px', gap: '4px', flexWrap: 'wrap' }}>
                 {isFeatured && <span className="bd p">⭐ Featured</span>}
                 {isPromoted && <span className="bd r">🔥 Promoted</span>}
+                {p.freeShipping?.enabled && <span className="bd">🚚 Free Shipping</span>}
+                {p.freeGift?.enabled && <span className="bd p">🎁 {p.freeGift.name}</span>}
+                {p.activeCampaign && (
+                  <span className="bd" style={{ background: '#18181b', color: '#ffd000' }}>
+                    {p.activeCampaign.label}: {K(p.activeCampaign.campaignPrice)}
+                  </span>
+                )}
               </div>
             )}
           </div>
@@ -220,6 +235,15 @@ export const MerchantView: React.FC<MerchantViewProps> = ({
           >
             📣 Feature / Promote
           </button>
+          {onOpenEditPromos && (
+            <button
+              type="button"
+              className="btn sm o"
+              onClick={() => onOpenEditPromos(p.id)}
+            >
+              ⚙️ Shipping, Gift &amp; Sale
+            </button>
+          )}
           <button
             className="btn sm o"
             onClick={() =>
@@ -407,6 +431,77 @@ export const MerchantView: React.FC<MerchantViewProps> = ({
         pendingPayments.map(renderPaymentCard)
       ) : (
         <p className="mu card">No pending group payments awaiting approval.</p>
+      )}
+
+      {(state.orders || []).length > 0 && (
+        <>
+          <h3 style={{ marginTop: '12px' }}>
+            Direct Orders &amp; Gift Fulfillment ({(state.orders || []).length})
+          </h3>
+          {(state.orders || []).map((ord) => (
+            <div key={ord.id} className="card">
+              <div className="row sp" style={{ flexWrap: 'wrap', gap: '6px' }}>
+                <b>
+                  {ord.buyerName} · {ord.productName} × {ord.quantity}
+                </b>
+                <span
+                  className={`bd ${
+                    ord.status === 'declined'
+                      ? 'r'
+                      : ord.status === 'pending_approval'
+                        ? 'p'
+                        : ''
+                  }`}
+                >
+                  {ord.status.replace('_', ' ')}
+                </span>
+              </div>
+              <div className="mu" style={{ marginTop: '4px' }}>
+                Code: <b>{ord.code}</b> · {ord.country} · Total Paid: <b>{K(ord.totalPaid)}</b>
+                {ord.freeShippingApplied
+                  ? ` · 🚚 Free Shipping (Merchant shipping cost: ${K(ord.merchantShippingCost)})`
+                  : ` · Shipping: ${K(ord.shippingFee)}`}
+                {' · '}Net Payout: <b>{K(ord.merchantNetPayout)}</b>
+              </div>
+              {ord.giftIncluded && (
+                <div style={{ marginTop: '4px' }}>
+                  <span className="bd p">🎁 Gift included: {ord.giftIncluded.name}</span>
+                </div>
+              )}
+              {onDecideOrder && ord.status === 'pending_approval' && (
+                <div className="row" style={{ marginTop: '8px', gap: '8px' }}>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    style={{ background: 'var(--gr)', color: '#041' }}
+                    onClick={() => void onDecideOrder(ord.id, 'approve')}
+                  >
+                    Approve Order
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    style={{ background: 'var(--rd)' }}
+                    onClick={() => void onDecideOrder(ord.id, 'decline')}
+                  >
+                    Decline
+                  </button>
+                </div>
+              )}
+              {onDecideOrder && ord.status === 'paid' && (
+                <div className="row" style={{ marginTop: '8px' }}>
+                  <button
+                    type="button"
+                    className="btn y sm"
+                    onClick={() => void onDecideOrder(ord.id, 'fulfill')}
+                  >
+                    📦 Mark Fulfilled{ord.giftIncluded ? ' (+ Gift Packed)' : ''}
+                  </button>
+                </div>
+              )}
+            </div>
+          ))}
+        </>
       )}
 
       <h3>Members &amp; deliveries</h3>

@@ -1,9 +1,32 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api/client';
+import {
+  DEFAULT_CAMPAIGN_SETTINGS,
+  DEFAULT_GIFT_CATALOG,
+  EAST_AFRICA_COUNTRIES,
+  evaluateFreeGift,
+  evaluateFreeShipping,
+} from '../../shared/promotions';
 import { LN, PL, PROMO_TIERS, type PromoTierId } from '../utils/defaults';
-import type { LenderInfo, MyGroupEntry, NotificationItem, Product } from '../types/buyoll';
+import type {
+  CampaignSettings,
+  FreeGiftConfig,
+  FreeShippingConfig,
+  GiftCatalogItem,
+  LenderInfo,
+  MyGroupEntry,
+  NotificationItem,
+  Product,
+  ProductCampaignsConfig,
+} from '../types/buyoll';
 import { CATS, K, inst } from '../utils/format';
 import type { PriceAlert } from '../utils/priceAlerts';
+import { GiftThumbnail } from './GiftThumbnail';
+import {
+  PromotionFormFields,
+  type ProductPromosDraft,
+  createDraftFromProduct,
+} from './PromotionFormFields';
 
 export type ActiveModal =
   | { type: 'notifications' }
@@ -12,6 +35,8 @@ export type ActiveModal =
   | { type: 'groupPay'; entry: MyGroupEntry }
   | { type: 'loan'; lenderId: number; pid?: number; gn?: string }
   | { type: 'upload' }
+  | { type: 'editPromos'; pid: number }
+  | { type: 'checkout'; pid: number }
   | { type: 'subscribe' }
   | { type: 'promote'; pid: number }
   | { type: 'declineDeposit'; id: number }
@@ -68,7 +93,23 @@ interface ModalsProps {
     desc: string;
     img?: string;
     spotlightTier?: 'none' | 'featured' | 'promoted' | 'both';
+    freeShipping?: FreeShippingConfig | null;
+    freeGift?: FreeGiftConfig | null;
+    campaigns?: ProductCampaignsConfig | null;
   }) => Promise<string | void>;
+  onSubmitProductPromos?: (pid: number, payload: ProductPromosDraft) => Promise<string | void>;
+  onSubmitCheckout?: (
+    payload: {
+      productId: number;
+      quantity: number;
+      country: string;
+      payMethod: 'wallet' | 'mpesa';
+      code?: string;
+    },
+    idempotencyKey?: string
+  ) => Promise<string | void>;
+  campaignSettings?: CampaignSettings;
+  giftCatalog?: GiftCatalogItem[];
   onSubmitSubscribe: (planIndex: number) => Promise<string | void>;
   onSubmitPromote: (pid: number, tier: PromoTierId) => Promise<string | void>;
   onConfirmDeclineDeposit: (id: number, reason: string) => void;
@@ -103,6 +144,10 @@ export const Modals: React.FC<ModalsProps> = ({
   onSubmitGroupPayment,
   onSubmitLoan,
   onSubmitUpload,
+  onSubmitProductPromos,
+  onSubmitCheckout,
+  campaignSettings = DEFAULT_CAMPAIGN_SETTINGS,
+  giftCatalog = DEFAULT_GIFT_CATALOG,
   onSubmitSubscribe,
   onSubmitPromote,
   onConfirmDeclineDeposit,
@@ -148,6 +193,19 @@ export const Modals: React.FC<ModalsProps> = ({
   const [uploadingImg, setUploadingImg] = useState(false);
   const [upWantFeatured, setUpWantFeatured] = useState(false);
   const [upWantPromoted, setUpWantPromoted] = useState(false);
+  const [upPromosDraft, setUpPromosDraft] = useState<ProductPromosDraft>(() =>
+    createDraftFromProduct()
+  );
+  const [editPromosDraft, setEditPromosDraft] = useState<ProductPromosDraft>(() =>
+    createDraftFromProduct()
+  );
+  const [savingPromos, setSavingPromos] = useState(false);
+
+  const [coQty, setCoQty] = useState('1');
+  const [coCountry, setCoCountry] = useState<string>('Kenya');
+  const [coPayMethod, setCoPayMethod] = useState<'wallet' | 'mpesa'>('wallet');
+  const [coCode, setCoCode] = useState('');
+  const [coSubmitting, setCoSubmitting] = useState(false);
 
   const [decReason, setDecReason] = useState('');
 
@@ -164,7 +222,8 @@ export const Modals: React.FC<ModalsProps> = ({
     if (modal?.type === 'groupPay') {
       const p = products.find((x) => x.id === modal.entry.pid);
       const g = p?.g.find((x) => x.n === modal.entry.g);
-      const daily = p && g ? inst(p.p, g.c) : 0;
+      const unitPrice = p ? (p.effectivePrice ?? p.p) : 0;
+      const daily = p && g ? inst(unitPrice, g.c) : 0;
       setPayMethod(memberWallet >= daily && daily > 0 ? 'wallet' : 'mpesa');
     } else {
       setPayMethod('mpesa');
@@ -198,8 +257,26 @@ export const Modals: React.FC<ModalsProps> = ({
     setUploadingImg(false);
     setUpWantFeatured(false);
     setUpWantPromoted(false);
+    setUpPromosDraft(createDraftFromProduct());
+    if (modal?.type === 'editPromos') {
+      const p = products.find((x) => x.id === modal.pid);
+      setEditPromosDraft(createDraftFromProduct(p));
+    } else {
+      setEditPromosDraft(createDraftFromProduct());
+    }
+    setSavingPromos(false);
+    if (modal?.type === 'checkout') {
+      setCoQty('1');
+      setCoCountry('Kenya');
+      setCoCode('');
+      const personal = Math.max(0, memberWallet - loanCredit);
+      const p = products.find((x) => x.id === modal.pid);
+      const unit = p ? (p.effectivePrice ?? p.p) : 0;
+      setCoPayMethod(personal >= unit && unit > 0 ? 'wallet' : 'mpesa');
+    }
+    setCoSubmitting(false);
     setDecReason('');
-  }, [modal, memberWallet, myGroups, products]);
+  }, [modal, memberWallet, loanCredit, memberName, memberCode, myGroups, products]);
 
   if (!modal) return null;
 
@@ -566,7 +643,8 @@ export const Modals: React.FC<ModalsProps> = ({
         const p = products.find((x) => x.id === modal.entry.pid);
         const g = p?.g.find((x) => x.n === modal.entry.g);
         if (!p || !g) return null;
-        const daily = inst(p.p, g.c);
+        const unitPrice = p.effectivePrice ?? p.p;
+        const daily = inst(unitPrice, g.c);
         const effectiveAmt = payAmt !== '' ? payAmt : String(daily);
         const numericAmt = Number(effectiveAmt);
         const canAffordWallet = memberWallet >= numericAmt && numericAmt >= daily;
@@ -581,6 +659,7 @@ export const Modals: React.FC<ModalsProps> = ({
             </div>
             <p className="mu">
               {p.n} · Owner: <b>{p.m}</b> · Daily: <b>{K(daily)}</b>/day
+              {p.activeCampaign ? ` (${p.activeCampaign.label} price ${K(unitPrice)})` : ''}
             </p>
 
             <div className="row" style={{ gap: '8px', margin: '10px 0' }}>
@@ -1032,6 +1111,15 @@ export const Modals: React.FC<ModalsProps> = ({
               )}
             </div>
 
+            <PromotionFormFields
+              normalPrice={Number(upPrice) || 0}
+              value={upPromosDraft}
+              onChange={setUpPromosDraft}
+              campaignSettings={campaignSettings}
+              giftCatalog={giftCatalog}
+              onToast={onToast}
+            />
+
             <button
               className="btn y bl"
               disabled={uploadingImg}
@@ -1071,6 +1159,9 @@ export const Modals: React.FC<ModalsProps> = ({
                   desc: upDesc.trim() || 'New product. Pay little by little.',
                   img: upImgUrl || undefined,
                   spotlightTier,
+                  freeShipping: upPromosDraft.freeShipping,
+                  freeGift: upPromosDraft.freeGift,
+                  campaigns: upPromosDraft.campaigns,
                 });
                 if (err) {
                   onToast(err);
@@ -1084,6 +1175,241 @@ export const Modals: React.FC<ModalsProps> = ({
                 : upWantFeatured || upWantPromoted
                   ? `Publish & Pay ${K((upWantFeatured ? 500 : 0) + (upWantPromoted ? 500 : 0))}`
                   : 'Publish & add groups'}
+            </button>
+          </>
+        );
+      }
+
+      case 'editPromos': {
+        const p = products.find((x) => x.id === modal.pid);
+        if (!p) return null;
+        return (
+          <>
+            <div className="row sp" style={{ marginBottom: '6px' }}>
+              <h3>⚙️ Shipping, Gift &amp; Sale Offers</h3>
+              <button type="button" className="btn o sm" onClick={onClose}>
+                ✕
+              </button>
+            </div>
+            <div className="mu" style={{ marginBottom: '6px' }}>
+              <b>{p.n}</b> · Normal price: <b>{K(p.p)}</b>
+            </div>
+            <PromotionFormFields
+              normalPrice={p.p}
+              value={editPromosDraft}
+              onChange={setEditPromosDraft}
+              campaignSettings={campaignSettings}
+              giftCatalog={giftCatalog}
+              onToast={onToast}
+              defaultExpanded
+            />
+            <button
+              type="button"
+              className="btn y bl"
+              disabled={savingPromos}
+              onClick={async () => {
+                if (!onSubmitProductPromos) return;
+                setSavingPromos(true);
+                const err = await onSubmitProductPromos(p.id, editPromosDraft);
+                setSavingPromos(false);
+                if (err) {
+                  onToast(err);
+                  return;
+                }
+                onClose();
+              }}
+            >
+              {savingPromos ? 'Saving...' : 'Save Product Offers'}
+            </button>
+          </>
+        );
+      }
+
+      case 'checkout': {
+        const p = products.find((x) => x.id === modal.pid);
+        if (!p) return null;
+        const maxQty = Math.max(1, Math.min(50, p.stock || 1));
+        const qty = Math.max(1, Math.min(maxQty, Math.floor(Number(coQty) || 1)));
+        const unitPrice = p.effectivePrice ?? p.p;
+        const subtotal = unitPrice * qty;
+        const shipEval = evaluateFreeShipping(p, {
+          orderAmount: subtotal,
+          quantity: qty,
+          country: coCountry,
+        });
+        const total = subtotal + shipEval.shippingFee;
+        const giftEval = evaluateFreeGift(p);
+        const personalWallet = Math.max(0, memberWallet - loanCredit);
+        const canAffordPersonal = personalWallet >= total;
+
+        return (
+          <>
+            <div className="row sp" style={{ marginBottom: '6px' }}>
+              <h3>🛍️ Direct Order Checkout</h3>
+              <button type="button" className="btn o sm" onClick={onClose}>
+                ✕
+              </button>
+            </div>
+            <div className="card" style={{ margin: '4px 0 8px', background: '#fffaf5', borderColor: '#fed7aa' }}>
+              <b>{p.n}</b>
+              <div className="mu">
+                Store: <b>{p.m}</b> · Till: <b>{p.till}</b> · {p.stock} in stock
+              </div>
+              <div style={{ marginTop: '4px' }}>
+                <b className="price" style={{ fontSize: '18px' }}>
+                  {K(unitPrice)}
+                </b>
+                {unitPrice < p.p && <span className="old">{K(p.p)}</span>}
+                {p.activeCampaign && (
+                  <span
+                    className="bd"
+                    style={{ marginLeft: '6px', background: '#18181b', color: '#ffd000' }}
+                  >
+                    {p.activeCampaign.label} (-{p.activeCampaign.discountPercent}%)
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="row" style={{ gap: '8px', flexWrap: 'wrap' }}>
+              <div style={{ flex: 1, minWidth: '110px' }}>
+                <label className="mu">Quantity (max {maxQty})</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={maxQty}
+                  value={coQty}
+                  onChange={(e) => setCoQty(e.target.value)}
+                />
+              </div>
+              <div style={{ flex: 2, minWidth: '150px' }}>
+                <label className="mu">Delivery Country (East Africa)</label>
+                <select value={coCountry} onChange={(e) => setCoCountry(e.target.value)}>
+                  {EAST_AFRICA_COUNTRIES.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {giftEval.available && giftEval.gift && (
+              <div
+                className="card row"
+                style={{ background: '#f0fdf4', borderColor: '#bbf7d0', margin: '6px 0' }}
+              >
+                <GiftThumbnail src={giftEval.gift.imageUrl} alt={giftEval.gift.name} size={34} />
+                <div style={{ fontSize: '12px', color: '#166534' }}>
+                  <b>🎁 Free Gift Included:</b> {giftEval.gift.name}
+                  {giftEval.remainingStock !== null && (
+                    <span className="mu" style={{ display: 'block', color: '#15803d' }}>
+                      {giftEval.remainingStock} remaining while stocks last
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+
+            <div className="card" style={{ margin: '6px 0 8px' }}>
+              <div className="row sp mu" style={{ fontSize: '12px' }}>
+                <span>
+                  Items ({qty} × {K(unitPrice)})
+                </span>
+                <b>{K(subtotal)}</b>
+              </div>
+              <div className="row sp mu" style={{ fontSize: '12px', marginTop: '4px' }}>
+                <span>Shipping ({coCountry})</span>
+                {shipEval.offered && shipEval.eligible ? (
+                  <b style={{ color: '#16a34a' }}>FREE (KSh 0)</b>
+                ) : (
+                  <b>{K(shipEval.shippingFee)}</b>
+                )}
+              </div>
+              {shipEval.reason && (
+                <div className="mu" style={{ fontSize: '11px', color: '#b45309', marginTop: '2px' }}>
+                  {shipEval.reason}
+                </div>
+              )}
+              <div
+                className="row sp"
+                style={{ marginTop: '6px', paddingTop: '6px', borderTop: '1px solid #e5e7eb' }}
+              >
+                <b>Estimated Total</b>
+                <b className="price" style={{ fontSize: '18px' }}>
+                  {K(total)}
+                </b>
+              </div>
+              <div className="mu" style={{ fontSize: '11px', marginTop: '4px' }}>
+                Final price, shipping &amp; gift eligibility are verified on the server.
+              </div>
+            </div>
+
+            <div className="row" style={{ gap: '8px', margin: '8px 0' }}>
+              <button
+                type="button"
+                className={`btn sm ${coPayMethod === 'wallet' ? 'y' : 'o'}`}
+                style={{ flex: 1 }}
+                onClick={() => setCoPayMethod('wallet')}
+              >
+                👛 Personal Wallet ({K(personalWallet)})
+              </button>
+              <button
+                type="button"
+                className={`btn sm ${coPayMethod === 'mpesa' ? 'y' : 'o'}`}
+                style={{ flex: 1 }}
+                onClick={() => setCoPayMethod('mpesa')}
+              >
+                📱 M-Pesa Till ({p.till})
+              </button>
+            </div>
+
+            {coPayMethod === 'mpesa' && (
+              <>
+                <label className="mu">
+                  Send <b>{K(total)}</b> to Till <b>{p.till}</b> and enter M-Pesa Code
+                </label>
+                <input
+                  placeholder="e.g. QF9387421"
+                  value={coCode}
+                  onChange={(e) => setCoCode(e.target.value)}
+                />
+              </>
+            )}
+
+            <button
+              type="button"
+              className="btn y bl"
+              disabled={coSubmitting || (coPayMethod === 'wallet' && !canAffordPersonal)}
+              onClick={async () => {
+                if (!onSubmitCheckout) return;
+                if (coPayMethod === 'mpesa' && !coCode.trim()) {
+                  onToast('Enter your M-Pesa transaction code');
+                  return;
+                }
+                setCoSubmitting(true);
+                const err = await onSubmitCheckout({
+                  productId: p.id,
+                  quantity: qty,
+                  country: coCountry,
+                  payMethod: coPayMethod,
+                  code: coPayMethod === 'mpesa' ? coCode.trim().toUpperCase() : undefined,
+                });
+                setCoSubmitting(false);
+                if (err) {
+                  onToast(err);
+                  return;
+                }
+                onClose();
+              }}
+            >
+              {coSubmitting
+                ? 'Processing...'
+                : coPayMethod === 'wallet'
+                  ? canAffordPersonal
+                    ? `Pay ${K(total)} from Wallet`
+                    : `Insufficient Personal Wallet (${K(total)} needed)`
+                  : `Submit M-Pesa Order (${K(total)})`}
             </button>
           </>
         );
