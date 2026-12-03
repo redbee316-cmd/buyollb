@@ -395,4 +395,5 @@ export const defState = (): AppState => ({
   lenders: LN,
   wishlist: [],
   joinRequests: [],
+  settings: { privateAlerts: true, groupReminders: true },
 });

@@ -24,6 +24,7 @@ import type {
   RevenueEntry,
   Role,
   TransactionItem,
+  UserSettings,
 } from '../src/types/buyoll.ts';
 import {
   BM,
@@ -127,6 +128,7 @@ export interface ServerDatabase {
   sus: string[];
   till: string;
   banner: string;
+  userSettings?: Record<string, UserSettings>;
 }
 
 export const DATA_DIR = process.env.DATA_DIR?.trim()
@@ -193,7 +195,7 @@ export function verifyPassword(password: string, salt: string, expectedHash: str
 
 function writeJsonAtomic(filePath: string, data: unknown) {
   ensureDirs();
-  const tmpFile = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const tmpFile = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
   fs.writeFileSync(tmpFile, JSON.stringify(data, null, 2), 'utf8');
   fs.renameSync(tmpFile, filePath);
 }
@@ -316,6 +318,7 @@ function createInitialDb(preserveAdmin?: { salt: string; hash: string; canonical
     sus: [],
     till: base.till,
     banner: base.banner,
+    userSettings: {},
   };
 }
 
@@ -497,6 +500,15 @@ export function getPrivateNotificationsForSession(
       return n.userId === session.userId;
     })
     .map(({ userId: _uid, ...clean }) => clean);
+}
+
+export function getUserSettings(db: ServerDatabase, userId: string): UserSettings {
+  const existing = db.userSettings?.[userId];
+  return {
+    privateAlerts: existing ? Boolean(existing.privateAlerts) : true,
+    groupReminders: existing ? Boolean(existing.groupReminders) : true,
+    updatedAt: existing?.updatedAt,
+  };
 }
 
 export function getGroupModerator(
@@ -759,6 +771,7 @@ export function getDb(): ServerDatabase {
           authAuditLog: raw.authAuditLog || [],
           idempotencyKeys: raw.idempotencyKeys || {},
           revokedTokens: (raw.revokedTokens || []).slice(-500),
+          userSettings: raw.userSettings || {},
         };
         return dbCache;
       }
@@ -1112,6 +1125,7 @@ export function buildClientState(
     joinRequests: visibleJoinRequests,
     merchantPlans,
     revenueLedger: session.role === 'admin' ? (db.revenueLedger || []) : undefined,
+    settings: getUserSettings(db, session.userId),
   };
 }
 
@@ -1188,6 +1202,7 @@ export function buildPublicShopState(db: ServerDatabase): AppState {
     lenders: buildAllLendersList(),
     wishlist: [],
     joinRequests: [],
+    settings: { privateAlerts: true, groupReminders: true },
   };
 }
 

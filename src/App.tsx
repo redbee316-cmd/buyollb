@@ -22,8 +22,9 @@ import {
   removePriceAlert,
   upsertPriceAlert,
 } from './utils/priceAlerts';
-import type { AppState, MyGroupEntry, Product, Tab } from './types/buyoll';
+import type { AppState, MyGroupEntry, Product, Tab, UserSettings } from './types/buyoll';
 import { K, inst } from './utils/format';
+import { DEFAULT_USER_SETTINGS, loadGuestSettings, saveGuestSettings } from './utils/settings';
 
 export default function App() {
   const [state, setState] = useState<AppState>(() => ({ ...defState(), role: null, name: 'Guest' }));
@@ -34,9 +35,15 @@ export default function App() {
   const [onboardingProductId, setOnboardingProductId] = useState<number | null>(null);
   const [priceAlertProductId, setPriceAlertProductId] = useState<number | null>(null);
   const [priceAlerts, setPriceAlerts] = useState<PriceAlert[]>(() => loadPriceAlerts());
+  const [guestSettings, setGuestSettings] = useState<UserSettings>(() => loadGuestSettings());
+  const [savingSettings, setSavingSettings] = useState(false);
   const [sessionStatus, setSessionStatus] = useState<'checking' | 'waking' | 'ready'>('checking');
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+
+  const effectiveSettings: UserSettings = state.role
+    ? state.settings || DEFAULT_USER_SETTINGS
+    : guestSettings;
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -134,7 +141,7 @@ export default function App() {
   useEffect(() => {
     const { alerts, newlyTriggered } = evaluatePriceAlerts(state.products);
     setPriceAlerts(alerts);
-    if (newlyTriggered.length > 0) {
+    if (newlyTriggered.length > 0 && effectiveSettings.privateAlerts) {
       const first = newlyTriggered[0];
       const msg =
         newlyTriggered.length === 1
@@ -142,7 +149,7 @@ export default function App() {
           : `${newlyTriggered.length} items dropped to your target price! Check Notifications.`;
       showToast(msg);
     }
-  }, [state.products, showToast]);
+  }, [state.products, effectiveSettings.privateAlerts, showToast]);
 
   const merchants = useMemo(
     () => [...new Set(state.products.map((p) => p.m))],
@@ -227,6 +234,90 @@ export default function App() {
       // keep modal open even if mark-read fails
     }
   }, [state.role, syncServerState]);
+
+  const handleUpdateSettings = useCallback(
+    async (patch: Partial<Pick<UserSettings, 'privateAlerts' | 'groupReminders'>>) => {
+      if (!state.role) {
+        const nextLocal: UserSettings = {
+          ...guestSettings,
+          ...patch,
+          updatedAt: new Date().toISOString(),
+        };
+        saveGuestSettings(nextLocal);
+        setGuestSettings(nextLocal);
+        showToast('Settings saved locally · Sign in to sync across devices');
+        return;
+      }
+
+      const prevSettings = state.settings || DEFAULT_USER_SETTINGS;
+      const optimistic: UserSettings = {
+        ...prevSettings,
+        ...patch,
+        updatedAt: new Date().toISOString(),
+      };
+      setState((prev) => ({ ...prev, settings: optimistic }));
+      setSavingSettings(true);
+      try {
+        const nextState = await api.updateSettings(patch);
+        syncServerState(nextState);
+        const savedSettings = nextState.settings || optimistic;
+        if (typeof patch.privateAlerts === 'boolean') {
+          showToast(
+            savedSettings.privateAlerts
+              ? 'Private Notifications turned On'
+              : 'Private Notifications turned Off'
+          );
+        } else if (typeof patch.groupReminders === 'boolean') {
+          showToast(
+            savedSettings.groupReminders
+              ? '10-Day Cycle Reminders turned On'
+              : '10-Day Cycle Reminders turned Off'
+          );
+        } else {
+          showToast('Settings saved to your account');
+        }
+      } catch (err) {
+        setState((prev) => ({ ...prev, settings: prevSettings }));
+        showToast(err instanceof Error ? err.message : 'Could not save settings');
+      } finally {
+        setSavingSettings(false);
+      }
+    },
+    [guestSettings, showToast, state.role, state.settings, syncServerState]
+  );
+
+  const handleOpenSettings = useCallback(() => {
+    setModal(null);
+    setAuthModalMode(null);
+    go('profile', null, null);
+    window.setTimeout(() => {
+      const el = document.getElementById('buyoll-settings-panel');
+      el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }, 60);
+  }, [go]);
+
+  const handleOpenCycleTracking = useCallback(() => {
+    setModal(null);
+    if (state.role === 'merchant') {
+      go('products', null, null);
+      return;
+    }
+    if (state.role === 'lender') {
+      go('loans', null, null);
+      return;
+    }
+    if (state.role === 'admin') {
+      go('groups', null, null);
+      return;
+    }
+    const activeGroup =
+      state.my.find((m) => m.st === 'ok') || state.my[0];
+    if (activeGroup) {
+      go('groups', 'track', `${activeGroup.pid}:${activeGroup.g}`);
+      return;
+    }
+    go('groups', null, null);
+  }, [go, state.my, state.role]);
 
   const handleClearReadNotifications = useCallback(async () => {
     if (!state.role) return;
@@ -782,6 +873,12 @@ export default function App() {
             onOpenOnboarding={(pid) => setOnboardingProductId(pid)}
             priceAlerts={priceAlerts}
             onOpenPriceAlert={(pid) => setPriceAlertProductId(pid)}
+            settings={effectiveSettings}
+            savingSettings={savingSettings}
+            onUpdateSettings={handleUpdateSettings}
+            onOpenNotifications={() => void handleOpenNotifications()}
+            onOpenCycleTracking={handleOpenCycleTracking}
+            onOpenSettings={handleOpenSettings}
             onShowReport={() => showToast(`Report: ${state.tx.length} transactions`)}
             onLogout={() => void handleLogout()}
             onReset={() => void handleReset()}
@@ -813,6 +910,11 @@ export default function App() {
             onDecideGroupPayment={(id, approve) => void handleDecideGroupPayment(id, approve)}
             onOpenProductAI={(pid) => setAiProductId(pid)}
             onOpenOnboarding={(pid) => setOnboardingProductId(pid)}
+            settings={effectiveSettings}
+            savingSettings={savingSettings}
+            onUpdateSettings={handleUpdateSettings}
+            onOpenNotifications={() => void handleOpenNotifications()}
+            onOpenCycleTracking={handleOpenCycleTracking}
             onToast={showToast}
             onAuthenticated={handleAuthenticated}
             onRequireAuth={handleRequireAuth}
@@ -836,6 +938,11 @@ export default function App() {
             }
             onCompleteLoan={(loanId) => void handleCompleteLoan(loanId)}
             onToggleWishlist={(pid) => void handleToggleWishlist(pid)}
+            settings={effectiveSettings}
+            savingSettings={savingSettings}
+            onUpdateSettings={handleUpdateSettings}
+            onOpenNotifications={() => void handleOpenNotifications()}
+            onOpenCycleTracking={handleOpenCycleTracking}
             onAuthenticated={handleAuthenticated}
             onToast={showToast}
             onRequireAuth={handleRequireAuth}
@@ -897,6 +1004,11 @@ export default function App() {
                 .catch((e) => showToast(e instanceof Error ? e.message : 'Failed'))
             }
             onToggleWishlist={(pid) => void handleToggleWishlist(pid)}
+            settings={effectiveSettings}
+            savingSettings={savingSettings}
+            onUpdateSettings={handleUpdateSettings}
+            onOpenNotifications={() => void handleOpenNotifications()}
+            onOpenCycleTracking={handleOpenCycleTracking}
             onAuthenticated={handleAuthenticated}
             onToast={showToast}
             onRequireAuth={handleRequireAuth}
@@ -959,6 +1071,9 @@ export default function App() {
         priceAlerts={priceAlerts}
         onViewPriceAlertProduct={(pid) => go('home', 'prod', pid)}
         onDismissPriceAlert={handleDismissPriceAlert}
+        privateAlertsEnabled={effectiveSettings.privateAlerts}
+        onOpenSettings={handleOpenSettings}
+        onTogglePrivateAlerts={(enabled) => void handleUpdateSettings({ privateAlerts: enabled })}
         onToast={showToast}
       />
 

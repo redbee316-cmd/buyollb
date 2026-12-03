@@ -2,7 +2,7 @@ import React from 'react';
 import { Bell, BellRing, HandCoins, Heart, HelpCircle, Search, Sparkles } from 'lucide-react';
 import { LN } from '../utils/defaults';
 import { MemberPaymentProgressChart } from './MemberPaymentProgressChart';
-import type { AppState, MyGroupEntry, Product, ProductGroup, Tab } from '../types/buyoll';
+import type { AppState, MyGroupEntry, Product, ProductGroup, Tab, UserSettings } from '../types/buyoll';
 import type { PriceAlert } from '../utils/priceAlerts';
 import {
   CATS,
@@ -72,6 +72,12 @@ interface MemberViewProps {
   onOpenOnboarding: (pid: number) => void;
   priceAlerts?: PriceAlert[];
   onOpenPriceAlert: (pid: number) => void;
+  settings?: UserSettings;
+  savingSettings?: boolean;
+  onUpdateSettings?: (patch: Partial<Pick<UserSettings, 'privateAlerts' | 'groupReminders'>>) => Promise<void> | void;
+  onOpenNotifications?: () => void;
+  onOpenCycleTracking?: () => void;
+  onOpenSettings?: () => void;
   onShowReport: () => void;
   onLogout: () => void;
   onReset: () => void;
@@ -109,6 +115,12 @@ export const MemberView: React.FC<MemberViewProps> = ({
   onOpenOnboarding,
   priceAlerts = [],
   onOpenPriceAlert,
+  settings,
+  savingSettings,
+  onUpdateSettings,
+  onOpenNotifications,
+  onOpenCycleTracking,
+  onOpenSettings,
   onShowReport,
   onLogout,
   onReset,
@@ -689,6 +701,61 @@ export const MemberView: React.FC<MemberViewProps> = ({
             or appointed by group)
             {im ? ' · you manage rules, referrals & payment adherence' : ''}
           </div>
+          {!isLenderReadOnly && !g.done && (
+            settings?.groupReminders !== false ? (
+              <div
+                style={{
+                  marginTop: '10px',
+                  padding: '8px 10px',
+                  borderRadius: '10px',
+                  background: '#fff7ed',
+                  border: '1px solid #fed7aa',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '8px',
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div style={{ fontSize: '12px', color: '#9a3412' }}>
+                  ⏰ <b>10-Day Cycle Reminder:</b> Round {g.rot} deadline is{' '}
+                  <b>{dl(Math.max(0, 10 - mx))}</b> ({Math.max(0, 10 - mx)} day
+                  {Math.max(0, 10 - mx) === 1 ? '' : 's'} remaining · {K(daily)}/day).
+                </div>
+                {onOpenSettings && (
+                  <button
+                    type="button"
+                    className="btn o sm"
+                    onClick={onOpenSettings}
+                    style={{ fontSize: '11px', padding: '4px 8px' }}
+                  >
+                    ⚙️ Reminder Settings →
+                  </button>
+                )}
+              </div>
+            ) : (
+              onOpenSettings && (
+                <div className="mu" style={{ marginTop: '8px', fontSize: '12px' }}>
+                  10-Day Cycle Reminders are Off ·{' '}
+                  <button
+                    type="button"
+                    onClick={onOpenSettings}
+                    style={{
+                      background: 'transparent',
+                      border: 0,
+                      padding: 0,
+                      color: '#e62e04',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                      fontSize: '12px',
+                    }}
+                  >
+                    Enable in Settings →
+                  </button>
+                </div>
+              )
+            )
+          )}
         </div>
 
         {state.role === 'member' && isMemberInGroup && (
@@ -1126,6 +1193,32 @@ export const MemberView: React.FC<MemberViewProps> = ({
     return (
       <>
         <PageTop title="My Groups" backTab="wallet" onBack={() => onGo('wallet')} />
+        {state.my.length > 0 && onOpenSettings && (
+          <div
+            className="card row sp"
+            style={{
+              background: settings?.groupReminders !== false ? '#fff7ed' : '#f9fafb',
+              borderColor: settings?.groupReminders !== false ? '#fed7aa' : '#e5e7eb',
+              gap: '8px',
+              flexWrap: 'wrap',
+              padding: '10px 12px',
+            }}
+          >
+            <div style={{ fontSize: '12px', color: settings?.groupReminders !== false ? '#9a3412' : '#4b5563' }}>
+              {settings?.groupReminders !== false
+                ? '⏰ 10-Day Cycle Reminders are On — upcoming daily deadlines are highlighted below.'
+                : '🔕 10-Day Cycle Reminders are Off.'}
+            </div>
+            <button
+              type="button"
+              className="btn o sm"
+              onClick={onOpenSettings}
+              style={{ fontSize: '11px', padding: '4px 8px' }}
+            >
+              ⚙️ Reminder Settings →
+            </button>
+          </div>
+        )}
         {state.my.length ? (
           state.my.map((m, i) => {
             const p = prod(m.pid);
@@ -1336,7 +1429,15 @@ export const MemberView: React.FC<MemberViewProps> = ({
             onAuthenticated={onAuthenticated}
             onToast={onToast}
           />
-          <ProfileSettingsPanel role={null} />
+          <ProfileSettingsPanel
+            role={null}
+            userName={state.name}
+            settings={settings}
+            savingSettings={savingSettings}
+            onUpdateSettings={onUpdateSettings}
+            onOpenNotifications={onOpenNotifications}
+            onOpenCycleTracking={onOpenCycleTracking}
+          />
         </div>
       </>
     );
@@ -1464,6 +1565,11 @@ export const MemberView: React.FC<MemberViewProps> = ({
         role="member"
         walletBalance={state.wallet}
         wishlistCount={wishlistIds.length}
+        settings={settings}
+        savingSettings={savingSettings}
+        onUpdateSettings={onUpdateSettings}
+        onOpenNotifications={onOpenNotifications}
+        onOpenCycleTracking={onOpenCycleTracking}
         onOpenWallet={() => onGo('wallet')}
         onOpenWishlist={() => onGo('wishlist')}
         onAuthenticated={onAuthenticated}

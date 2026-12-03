@@ -45,6 +45,7 @@ import {
   getRoleDb,
   getScopedAiHistory,
   getSessionRecord,
+  getUserSettings,
   hashPassword,
   inst,
   isGroupModerator,
@@ -200,7 +201,8 @@ function parseSessionCookie(req: Request): string | null {
 
 function isHttpsRequest(req: Request): boolean {
   const xfProto = req.headers['x-forwarded-proto'];
-  const proto = Array.isArray(xfProto) ? xfProto[0] : xfProto;
+  const rawProto = Array.isArray(xfProto) ? xfProto[0] : xfProto;
+  const proto = typeof rawProto === 'string' ? rawProto.split(',')[0].trim().toLowerCase() : '';
   return Boolean(req.secure || proto === 'https' || process.env.NODE_ENV === 'production');
 }
 
@@ -238,19 +240,37 @@ function clearSessionCookie(req: Request, res: Response) {
   res.setHeader('Set-Cookie', attrs);
 }
 
+function addOriginWithPreviewSibling(allowed: Set<string>, origin: string) {
+  const clean = origin.trim().replace(/\/$/, '');
+  if (!clean) return;
+  allowed.add(clean);
+  if (clean.startsWith('https://ais-dev-')) {
+    allowed.add(`https://ais-pre-${clean.slice('https://ais-dev-'.length)}`);
+  } else if (clean.startsWith('https://ais-pre-')) {
+    allowed.add(`https://ais-dev-${clean.slice('https://ais-pre-'.length)}`);
+  }
+}
+
 function buildAllowedOrigins(req: Request): Set<string> {
   const allowed = new Set<string>();
-  const envList = `${process.env.CORS_ORIGINS || ''},${process.env.APP_URL || ''}`;
+  const envList = `${process.env.CORS_ORIGINS || ''},${process.env.APP_URL || ''},${process.env.RENDER_EXTERNAL_URL || ''}`;
   for (const raw of envList.split(',')) {
-    const clean = raw.trim().replace(/\/$/, '');
-    if (clean) allowed.add(clean);
+    addOriginWithPreviewSibling(allowed, raw);
   }
+  const hostCandidates: string[] = [];
   const xfHost = req.headers['x-forwarded-host'];
-  const host = (Array.isArray(xfHost) ? xfHost[0] : xfHost) || req.headers.host;
-  if (host) {
-    allowed.add(`https://${host}`);
-    if (process.env.NODE_ENV !== 'production') {
-      allowed.add(`http://${host}`);
+  if (Array.isArray(xfHost)) hostCandidates.push(...xfHost);
+  else if (typeof xfHost === 'string') hostCandidates.push(xfHost);
+  if (typeof req.headers.host === 'string') hostCandidates.push(req.headers.host);
+
+  for (const rawList of hostCandidates) {
+    for (const part of rawList.split(',')) {
+      const host = part.trim();
+      if (!host) continue;
+      addOriginWithPreviewSibling(allowed, `https://${host}`);
+      if (!isHttpsRequest(req) || process.env.NODE_ENV !== 'production') {
+        allowed.add(`http://${host}`);
+      }
     }
   }
   if (process.env.NODE_ENV !== 'production') {
@@ -451,7 +471,12 @@ async function startServer() {
     express.static(UPLOADS_DIR)
   );
 
-  // ---------- AUTH ROUTES ----------
+  // ---------- HEALTH & AUTH ROUTES ----------
+
+  app.get('/api/health', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, ts: Date.now() });
+  });
 
   app.get('/api/auth/config', (_req, res) => {
     res.setHeader('Cache-Control', 'public, max-age=60');
@@ -1141,6 +1166,53 @@ async function startServer() {
     res.json({
       notifications,
       unreadCount: notifications.filter((n) => !n.s).length,
+      state: buildClientState(db, session),
+    });
+  });
+
+  // ---------- USER SETTINGS (PRIVATE NOTIFICATIONS & 10-DAY CYCLE REMINDERS) ----------
+
+  app.get('/api/settings', requireAuth, (req: AuthedRequest, res) => {
+    const db = getDb();
+    const session = req.session!;
+    res.json({
+      settings: getUserSettings(db, session.userId),
+      state: buildClientState(db, session),
+    });
+  });
+
+  app.put('/api/settings', requireAuth, (req: AuthedRequest, res) => {
+    const db = getDb();
+    const session = req.session!;
+    const current = getUserSettings(db, session.userId);
+    const hasPrivateAlerts = Object.prototype.hasOwnProperty.call(req.body || {}, 'privateAlerts');
+    const hasGroupReminders = Object.prototype.hasOwnProperty.call(req.body || {}, 'groupReminders');
+
+    if (!hasPrivateAlerts && !hasGroupReminders) {
+      res.status(400).json({ error: 'Provide privateAlerts or groupReminders to update.' });
+      return;
+    }
+    if (hasPrivateAlerts && typeof req.body.privateAlerts !== 'boolean') {
+      res.status(400).json({ error: 'privateAlerts must be a boolean.' });
+      return;
+    }
+    if (hasGroupReminders && typeof req.body.groupReminders !== 'boolean') {
+      res.status(400).json({ error: 'groupReminders must be a boolean.' });
+      return;
+    }
+
+    const updated = {
+      privateAlerts: hasPrivateAlerts ? Boolean(req.body.privateAlerts) : current.privateAlerts,
+      groupReminders: hasGroupReminders ? Boolean(req.body.groupReminders) : current.groupReminders,
+      updatedAt: new Date().toISOString(),
+    };
+
+    db.userSettings = db.userSettings || {};
+    db.userSettings[session.userId] = updated;
+    saveDb();
+
+    res.json({
+      settings: updated,
       state: buildClientState(db, session),
     });
   });
@@ -3513,6 +3585,17 @@ async function startServer() {
   app.post('/api/demo/reset', requireAuth, (req: AuthedRequest, res) => {
     const db = resetDemoDb(true);
     res.json({ state: buildClientState(db, req.session!) });
+  });
+
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('[server] Unhandled route error:', err);
+    if (res.headersSent) return;
+    res.status(500).json({
+      error: {
+        code: 'SERVER_ERROR',
+        message: 'Unexpected server error. Please try again.',
+      },
+    });
   });
 
   // ---------- VITE DEV / PROD STATIC SERVING ----------

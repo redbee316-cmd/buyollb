@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { LN } from '../utils/defaults';
-import type { AppState, DepositItem, RevenueCategory, RevenueEntry, Tab } from '../types/buyoll';
+import type { AppState, DepositItem, RevenueCategory, RevenueEntry, Tab, UserSettings } from '../types/buyoll';
 import { BM, K, dn } from '../utils/format';
 import { PageTop, ProductThumb, ProfileView, WishlistView } from './SharedViews';
 import type { AuthModalMode } from './LoginView';
@@ -8,6 +8,11 @@ import type { AuthModalMode } from './LoginView';
 interface AdminViewProps {
   state: AppState;
   merchants: string[];
+  settings?: UserSettings;
+  savingSettings?: boolean;
+  onUpdateSettings?: (patch: Partial<Pick<UserSettings, 'privateAlerts' | 'groupReminders'>>) => Promise<void> | void;
+  onOpenNotifications?: () => void;
+  onOpenCycleTracking?: () => void;
   onGo: (tab: Tab, view?: string | null, sel?: string | number | null) => void;
   onApproveDeposit: (id: number) => void;
   onOpenDeclineDeposit: (id: number) => void;
@@ -29,6 +34,11 @@ interface AdminViewProps {
 export const AdminView: React.FC<AdminViewProps> = ({
   state,
   merchants,
+  settings,
+  savingSettings,
+  onUpdateSettings,
+  onOpenNotifications,
+  onOpenCycleTracking,
   onGo,
   onApproveDeposit,
   onOpenDeclineDeposit,
@@ -70,6 +80,11 @@ export const AdminView: React.FC<AdminViewProps> = ({
         name={state.name}
         role="admin"
         wishlistCount={wishlistCount}
+        settings={settings}
+        savingSettings={savingSettings}
+        onUpdateSettings={onUpdateSettings}
+        onOpenNotifications={onOpenNotifications}
+        onOpenCycleTracking={onOpenCycleTracking}
         onOpenWishlist={() => onGo('wishlist')}
         onOpenAdminSettings={() => onGo('set')}
         onAuthenticated={onAuthenticated}
@@ -532,7 +547,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
   if (t === 'set') {
     return (
       <>
-        <PageTop title="Platform settings" />
+        <PageTop title="Platform settings" backTab="profile" onBack={() => onGo('profile')} />
         <div className="card">
           <label className="mu">M-Pesa Till / Paybill shown in deposit pop-ups</label>
           <input value={tillVal} onChange={(e) => setTillVal(e.target.value)} />
@@ -543,6 +558,14 @@ export const AdminView: React.FC<AdminViewProps> = ({
             onClick={() => onSaveSettings(tillVal, bannerVal)}
           >
             Save settings
+          </button>
+          <button
+            type="button"
+            className="btn o bl"
+            style={{ marginTop: '8px' }}
+            onClick={() => onGo('profile')}
+          >
+            ← Back to Profile &amp; Notification Settings
           </button>
         </div>
         <div className="card mu">

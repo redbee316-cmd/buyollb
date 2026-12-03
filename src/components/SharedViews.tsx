@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
 import { Heart } from 'lucide-react';
-import type { AppState, Product, Role, Tab } from '../types/buyoll';
+import type { AppState, Product, Role, Tab, UserSettings } from '../types/buyoll';
 import { K, dc } from '../utils/format';
+import { DEFAULT_USER_SETTINGS } from '../utils/settings';
 import type { AuthModalMode } from './LoginView';
 import { BuyollProfileAuth } from './BuyollProfileAuth';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -325,39 +326,115 @@ export const WalletView: React.FC<{
 
 export const ProfileSettingsPanel: React.FC<{
   role: Role | null;
+  userName?: string;
+  settings?: UserSettings;
+  savingSettings?: boolean;
+  onUpdateSettings?: (patch: Partial<Pick<UserSettings, 'privateAlerts' | 'groupReminders'>>) => Promise<void> | void;
+  onOpenNotifications?: () => void;
+  onOpenCycleTracking?: () => void;
   onOpenAdminSettings?: () => void;
-}> = ({ role, onOpenAdminSettings }) => {
-  const [privateAlerts, setPrivateAlerts] = useState(true);
-  const [groupReminders, setGroupReminders] = useState(true);
+}> = ({
+  role,
+  userName,
+  settings,
+  savingSettings = false,
+  onUpdateSettings,
+  onOpenNotifications,
+  onOpenCycleTracking,
+  onOpenAdminSettings,
+}) => {
+  const effective = settings || DEFAULT_USER_SETTINGS;
+  const privateAlerts = effective.privateAlerts;
+  const groupReminders = effective.groupReminders;
+
+  const cycleLinkLabel =
+    role === 'merchant'
+      ? 'Open Products & Approvals →'
+      : role === 'lender'
+        ? 'Open Loan Pipeline →'
+        : 'Open Payment Tracking →';
 
   return (
-    <div className="bpa-settings-card">
-      <h3 style={{ fontSize: '17px', marginBottom: '4px' }}>⚙️ Settings</h3>
+    <div id="buyoll-settings-panel" className="bpa-settings-card">
+      <div className="row sp" style={{ flexWrap: 'wrap', gap: '8px', marginBottom: '4px' }}>
+        <h3 style={{ fontSize: '17px', margin: 0 }}>⚙️ Settings</h3>
+        <span className="bd" style={{ fontSize: '11px' }}>
+          {role
+            ? `Synced to ${userName ? `@${userName}` : `${role} account`}`
+            : 'Saved locally · Sign in to sync'}
+        </span>
+      </div>
       <p className="mu" style={{ margin: '0 0 8px' }}>
         Manage your private notifications, account preferences, and privacy settings.
       </p>
-      <div className="tx" style={{ padding: '12px 0' }}>
-        <div style={{ flex: 1 }}>
+      <div className="tx" style={{ padding: '12px 0', gap: '12px', flexWrap: 'wrap' }}>
+        <div style={{ flex: 1, minWidth: '210px' }}>
           <b style={{ fontSize: '15px' }}>Private Notifications</b>
           <div className="mu">Only your account receives and reads your alerts</div>
+          {onOpenNotifications && (
+            <button
+              type="button"
+              onClick={onOpenNotifications}
+              style={{
+                background: 'transparent',
+                border: 0,
+                padding: '4px 0 0',
+                color: '#e62e04',
+                fontSize: '12px',
+                fontWeight: 700,
+                cursor: 'pointer',
+              }}
+            >
+              Open Alerts Inbox →
+            </button>
+          )}
         </div>
         <button
           type="button"
+          aria-pressed={privateAlerts}
+          disabled={savingSettings}
           className={`bpa-settings-toggle ${privateAlerts ? '' : 'off'}`}
-          onClick={() => setPrivateAlerts((prev) => !prev)}
+          onClick={() => void onUpdateSettings?.({ privateAlerts: !privateAlerts })}
         >
           {privateAlerts ? 'On' : 'Off'}
         </button>
       </div>
-      <div className="tx" style={{ padding: '12px 0', borderBottom: role === 'admin' ? undefined : 0 }}>
-        <div style={{ flex: 1 }}>
+      <div
+        className="tx"
+        style={{
+          padding: '12px 0',
+          gap: '12px',
+          flexWrap: 'wrap',
+          borderBottom: role === 'admin' ? undefined : 0,
+        }}
+      >
+        <div style={{ flex: 1, minWidth: '210px' }}>
           <b style={{ fontSize: '15px' }}>10-Day Cycle Reminders</b>
           <div className="mu">Highlight upcoming daily payment deadlines</div>
+          {onOpenCycleTracking && (
+            <button
+              type="button"
+              onClick={onOpenCycleTracking}
+              style={{
+                background: 'transparent',
+                border: 0,
+                padding: '4px 0 0',
+                color: '#e62e04',
+                fontSize: '12px',
+                fontWeight: 700,
+                cursor: 'pointer',
+              }}
+            >
+              {cycleLinkLabel}
+            </button>
+          )}
         </div>
         <button
           type="button"
+          aria-pressed={groupReminders}
+          disabled={savingSettings}
           className={`bpa-settings-toggle ${groupReminders ? '' : 'off'}`}
-          onClick={() => setGroupReminders((prev) => !prev)}
+          onClick={() => void onUpdateSettings?.({ groupReminders: !groupReminders })}
         >
           {groupReminders ? 'On' : 'Off'}
         </button>
@@ -514,6 +591,11 @@ export const ProfileView: React.FC<{
   role: Role;
   walletBalance?: number;
   wishlistCount?: number;
+  settings?: UserSettings;
+  savingSettings?: boolean;
+  onUpdateSettings?: (patch: Partial<Pick<UserSettings, 'privateAlerts' | 'groupReminders'>>) => Promise<void> | void;
+  onOpenNotifications?: () => void;
+  onOpenCycleTracking?: () => void;
   onOpenWallet?: () => void;
   onOpenWishlist?: () => void;
   onOpenAdminSettings?: () => void;
@@ -527,6 +609,11 @@ export const ProfileView: React.FC<{
   role,
   walletBalance,
   wishlistCount = 0,
+  settings,
+  savingSettings,
+  onUpdateSettings,
+  onOpenNotifications,
+  onOpenCycleTracking,
   onOpenWallet,
   onOpenWishlist,
   onOpenAdminSettings,
@@ -569,7 +656,16 @@ export const ProfileView: React.FC<{
         onToast={onToast}
       />
 
-      <ProfileSettingsPanel role={role} onOpenAdminSettings={onOpenAdminSettings} />
+      <ProfileSettingsPanel
+        role={role}
+        userName={name}
+        settings={settings}
+        savingSettings={savingSettings}
+        onUpdateSettings={onUpdateSettings}
+        onOpenNotifications={onOpenNotifications}
+        onOpenCycleTracking={onOpenCycleTracking}
+        onOpenAdminSettings={onOpenAdminSettings}
+      />
 
       <div className="bpa-settings-card">
         <h3>Session &amp; Security</h3>

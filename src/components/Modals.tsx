@@ -76,6 +76,9 @@ interface ModalsProps {
   priceAlerts?: PriceAlert[];
   onViewPriceAlertProduct?: (pid: number) => void;
   onDismissPriceAlert?: (pid: number) => void;
+  privateAlertsEnabled?: boolean;
+  onOpenSettings?: () => void;
+  onTogglePrivateAlerts?: (enabled: boolean) => void;
   onToast: (msg: string) => void;
 }
 
@@ -107,6 +110,9 @@ export const Modals: React.FC<ModalsProps> = ({
   priceAlerts = [],
   onViewPriceAlertProduct,
   onDismissPriceAlert,
+  privateAlertsEnabled = true,
+  onOpenSettings,
+  onTogglePrivateAlerts,
   onToast,
 }) => {
   const [depCode, setDepCode] = useState('');
@@ -219,9 +225,21 @@ export const Modals: React.FC<ModalsProps> = ({
         });
         return (
           <>
-            <div className="row sp" style={{ marginBottom: '6px' }}>
+            <div className="row sp" style={{ marginBottom: '6px', flexWrap: 'wrap', gap: '6px' }}>
               <h3>🔔 Notifications &amp; Price Alerts</h3>
               <div className="row" style={{ gap: '6px' }}>
+                {onOpenSettings && (
+                  <button
+                    type="button"
+                    className="btn o sm"
+                    onClick={() => {
+                      onClose();
+                      onOpenSettings();
+                    }}
+                  >
+                    ⚙️ Settings
+                  </button>
+                )}
                 {!isGuest && hasRead && (
                   <button
                     type="button"
@@ -236,6 +254,33 @@ export const Modals: React.FC<ModalsProps> = ({
                 </button>
               </div>
             </div>
+
+            {!privateAlertsEnabled && (
+              <div
+                className="card row sp"
+                style={{
+                  background: '#fff7ed',
+                  borderColor: '#fed7aa',
+                  padding: '8px 10px',
+                  margin: '6px 0 10px',
+                  gap: '8px',
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div style={{ fontSize: '12px', color: '#9a3412' }}>
+                  🔕 <b>Private Notifications are Off.</b> Live popup alerts are paused.
+                </div>
+                {onTogglePrivateAlerts && (
+                  <button
+                    type="button"
+                    className="btn y sm"
+                    onClick={() => onTogglePrivateAlerts(true)}
+                  >
+                    Turn On
+                  </button>
+                )}
+              </div>
+            )}
 
             {triggeredAlerts.length > 0 && (
               <div style={{ marginBottom: '10px' }}>

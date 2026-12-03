@@ -1,11 +1,16 @@
 import React, { useState } from 'react';
-import type { AppState, LoanRequest, Tab } from '../types/buyoll';
+import type { AppState, LoanRequest, Tab, UserSettings } from '../types/buyoll';
 import { K, ME } from '../utils/format';
 import type { AuthModalMode } from './LoginView';
 import { PageTop, ProfileView, WalletView, WishlistView } from './SharedViews';
 
 interface LenderViewProps {
   state: AppState;
+  settings?: UserSettings;
+  savingSettings?: boolean;
+  onUpdateSettings?: (patch: Partial<Pick<UserSettings, 'privateAlerts' | 'groupReminders'>>) => Promise<void> | void;
+  onOpenNotifications?: () => void;
+  onOpenCycleTracking?: () => void;
   onGo: (tab: Tab, view?: string | null, sel?: string | number | null) => void;
   onOpenDeposit: () => void;
   onDecideLoan: (id: number, approve: boolean) => void;
@@ -29,6 +34,11 @@ interface LenderViewProps {
 
 export const LenderView: React.FC<LenderViewProps> = ({
   state,
+  settings,
+  savingSettings,
+  onUpdateSettings,
+  onOpenNotifications,
+  onOpenCycleTracking,
   onGo,
   onOpenDeposit,
   onDecideLoan,
@@ -72,6 +82,11 @@ export const LenderView: React.FC<LenderViewProps> = ({
         role="lender"
         walletBalance={state.lw}
         wishlistCount={wishlistCount}
+        settings={settings}
+        savingSettings={savingSettings}
+        onUpdateSettings={onUpdateSettings}
+        onOpenNotifications={onOpenNotifications}
+        onOpenCycleTracking={onOpenCycleTracking}
         onOpenWallet={() => onGo('wallet')}
         onOpenWishlist={() => onGo('wishlist')}
         onAuthenticated={onAuthenticated}

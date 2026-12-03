@@ -1,4 +1,4 @@
-import type { AiInquiry, AppState, Role } from '../types/buyoll';
+import type { AiInquiry, AppState, Role, UserSettings } from '../types/buyoll';
 
 let memoryToken: string | null = null;
 
@@ -11,6 +11,14 @@ export function getAuthToken(): string | null {
 }
 
 const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '');
+let preferSameOriginFallback = false;
+
+function createIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
 
 export interface AuthConfig {
   minUsernameLength: number;
@@ -50,19 +58,24 @@ export class ApiError extends Error {
   }
 }
 
-async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
-  const headers: Record<string, string> = {
-    'X-Requested-With': 'Buyoll-Client',
-    ...(options.headers as Record<string, string> | undefined),
-  };
-  if (options.body && !headers['Content-Type']) {
-    headers['Content-Type'] = 'application/json';
-  }
-  if (memoryToken) {
-    headers['Authorization'] = `Bearer ${memoryToken}`;
-  }
+function canRetryTransientRequest(url: string, method: string, headers: Record<string, string>): boolean {
+  const upper = method.toUpperCase();
+  if (upper === 'GET' || upper === 'HEAD' || upper === 'OPTIONS') return true;
+  if (headers['Idempotency-Key'] || headers['idempotency-key']) return true;
+  return (
+    url === '/api/auth/login' ||
+    url === '/api/auth/admin-login' ||
+    url === '/api/auth/admin-claim' ||
+    url === '/api/auth/forgot-password/verify'
+  );
+}
 
-  const targetUrl = url.startsWith('http') ? url : `${API_BASE}${url}`;
+async function singleFetchAttempt(
+  targetUrl: string,
+  options: RequestInit,
+  headers: Record<string, string>,
+  timeoutMs: number
+): Promise<Response> {
   const controller = new AbortController();
   let timedOut = false;
   let externalSignalCleanup: (() => void) | undefined;
@@ -80,21 +93,18 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
   const timeoutId = window.setTimeout(() => {
     timedOut = true;
     controller.abort();
-  }, 12000);
+  }, timeoutMs);
 
-  let res: Response;
   try {
-    res = await fetch(targetUrl, {
+    return await fetch(targetUrl, {
       ...options,
       signal: controller.signal,
       credentials: 'include',
       headers,
     });
   } catch (err) {
-    window.clearTimeout(timeoutId);
-    externalSignalCleanup?.();
     if (timedOut) {
-      throw new ApiError('The server took too long to respond. Please try again.', 0, {
+      throw new ApiError('The Buyoll server took too long to respond. Please try again.', 0, {
         code: 'TIMEOUT',
         isTimeout: true,
         isNetworkError: true,
@@ -103,8 +113,11 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
     if (err instanceof DOMException && err.name === 'AbortError') {
       throw err;
     }
+    const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
     throw new ApiError(
-      'Unable to connect to Buyoll right now. Check your internet connection and try again.',
+      isOffline
+        ? 'You appear to be offline. Check your internet connection and try again.'
+        : 'Unable to reach the Buyoll server right now (it may be waking up). Please try again in a moment.',
       0,
       {
         code: 'NETWORK_ERROR',
@@ -114,6 +127,78 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
   } finally {
     window.clearTimeout(timeoutId);
     externalSignalCleanup?.();
+  }
+}
+
+async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
+  const headers: Record<string, string> = {
+    'X-Requested-With': 'Buyoll-Client',
+    ...(options.headers as Record<string, string> | undefined),
+  };
+  if (options.body && !headers['Content-Type']) {
+    headers['Content-Type'] = 'application/json';
+  }
+  if (memoryToken) {
+    headers['Authorization'] = `Bearer ${memoryToken}`;
+  }
+
+  const method = (options.method || 'GET').toUpperCase();
+  const isRetryable = !options.signal && canRetryTransientRequest(url, method, headers);
+  const retryDelaysMs = isRetryable ? [900, 2000] : [];
+
+  let res: Response | null = null;
+  let lastNetworkErr: unknown = null;
+
+  for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
+    const useBase = !preferSameOriginFallback && Boolean(API_BASE);
+    const targetUrl = url.startsWith('http') ? url : useBase ? `${API_BASE}${url}` : url;
+    try {
+      res = await singleFetchAttempt(targetUrl, options, headers, 25000);
+      if ([502, 503, 504].includes(res.status) && attempt < retryDelaysMs.length) {
+        await new Promise((resolve) => window.setTimeout(resolve, retryDelaysMs[attempt]));
+        continue;
+      }
+      break;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw err;
+      }
+      // If a separate VITE_API_URL failed at network level while same-origin /api/health works, switch cleanly
+      if (
+        API_BASE &&
+        !preferSameOriginFallback &&
+        !url.startsWith('http') &&
+        err instanceof ApiError &&
+        err.code === 'NETWORK_ERROR'
+      ) {
+        try {
+          const probe = await singleFetchAttempt(url, options, headers, 15000);
+          preferSameOriginFallback = true;
+          res = probe;
+          break;
+        } catch {
+          // continue normal retry loop
+        }
+      }
+      lastNetworkErr = err;
+      if (
+        attempt >= retryDelaysMs.length ||
+        (typeof navigator !== 'undefined' && navigator.onLine === false)
+      ) {
+        throw err;
+      }
+      await new Promise((resolve) => window.setTimeout(resolve, retryDelaysMs[attempt]));
+    }
+  }
+
+  if (!res) {
+    throw lastNetworkErr instanceof Error
+      ? lastNetworkErr
+      : new ApiError(
+          'Unable to reach the Buyoll server right now. Please try again in a moment.',
+          0,
+          { code: 'NETWORK_ERROR', isNetworkError: true }
+        );
   }
 
   const data = await res.json().catch(() => ({}));
@@ -190,7 +275,7 @@ export const api = {
   ) => {
     const res = await apiFetch<{ token: string; state: AppState }>('/api/auth/register', {
       method: 'POST',
-      headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
+      headers: { 'Idempotency-Key': idempotencyKey || createIdempotencyKey() },
       body: JSON.stringify({ username, password, repeatPassword, role }),
     });
     setAuthToken(res.token);
@@ -277,6 +362,15 @@ export const api = {
     apiFetch<{ state: AppState }>('/api/notifications/clear', { method: 'POST' }).then(
       (r) => r.state
     ),
+
+  getSettings: () =>
+    apiFetch<{ settings: UserSettings; state: AppState }>('/api/settings'),
+
+  updateSettings: (payload: Partial<Pick<UserSettings, 'privateAlerts' | 'groupReminders'>>) =>
+    apiFetch<{ settings: UserSettings; state: AppState }>('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }).then((r) => r.state),
 
   toggleWishlist: (pid: number) =>
     apiFetch<{ saved: boolean; state: AppState }>('/api/wishlist/toggle', {

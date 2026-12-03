@@ -1,11 +1,16 @@
 import React, { useState } from 'react';
-import type { AppState, PendingGroupPayment, Tab } from '../types/buyoll';
+import type { AppState, PendingGroupPayment, Tab, UserSettings } from '../types/buyoll';
 import { BM, K, dn, inst } from '../utils/format';
 import type { AuthModalMode } from './LoginView';
 import { PageTop, ProductThumb, ProfileView, WalletView, WishlistView } from './SharedViews';
 
 interface MerchantViewProps {
   state: AppState;
+  settings?: UserSettings;
+  savingSettings?: boolean;
+  onUpdateSettings?: (patch: Partial<Pick<UserSettings, 'privateAlerts' | 'groupReminders'>>) => Promise<void> | void;
+  onOpenNotifications?: () => void;
+  onOpenCycleTracking?: () => void;
   onGo: (tab: Tab, view?: string | null, sel?: string | number | null) => void;
   onOpenDeposit: () => void;
   onOpenSubscribe: () => void;
@@ -25,6 +30,11 @@ interface MerchantViewProps {
 
 export const MerchantView: React.FC<MerchantViewProps> = ({
   state,
+  settings,
+  savingSettings,
+  onUpdateSettings,
+  onOpenNotifications,
+  onOpenCycleTracking,
   onGo,
   onOpenDeposit,
   onOpenSubscribe,
@@ -151,6 +161,11 @@ export const MerchantView: React.FC<MerchantViewProps> = ({
         role="merchant"
         walletBalance={state.mw}
         wishlistCount={wishlistCount}
+        settings={settings}
+        savingSettings={savingSettings}
+        onUpdateSettings={onUpdateSettings}
+        onOpenNotifications={onOpenNotifications}
+        onOpenCycleTracking={onOpenCycleTracking}
         onOpenWallet={() => onGo('wallet')}
         onOpenWishlist={() => onGo('wishlist')}
         onAuthenticated={onAuthenticated}

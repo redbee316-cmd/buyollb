@@ -308,4 +308,11 @@ export interface AppState {
   joinRequests?: PendingJoinRequest[];
   merchantPlans?: Record<string, { n: string; term: string; active: boolean; exp?: string; max: number }>;
   revenueLedger?: RevenueEntry[];
+  settings?: UserSettings;
+}
+
+export interface UserSettings {
+  privateAlerts: boolean;
+  groupReminders: boolean;
+  updatedAt?: string;
 }
