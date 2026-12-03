@@ -429,6 +429,64 @@ export interface AppState {
   campaignSettings?: CampaignSettings;
   giftCatalog?: GiftCatalogItem[];
   orders?: OrderRecord[];
+  tickerItems?: TickerItem[];
+  tickerSettings?: TickerSettings;
+  verifiedShops?: string[];
+}
+
+export type TickerItemType =
+  | 'deals'
+  | 'promotion'
+  | 'ad'
+  | 'black_friday'
+  | 'cyber_monday'
+  | 'win_car'
+  | 'win_presents';
+
+export type TickerBadge = '' | 'Ad' | 'Sponsored' | 'Hot';
+
+export interface TickerItem {
+  id: string;
+  type: TickerItemType;
+  text: string;
+  emoji?: string;
+  link?: string;
+  verifiedShop?: string;
+  badge?: TickerBadge;
+  termsUrl?: string;
+  startsAt?: string | null;
+  endsAt?: string | null;
+  priority: number;
+  enabled: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface TickerSettings {
+  enabled: boolean;
+  speedSeconds: number;
+  maxItems: number;
+}
+
+export interface ResolvedTickerItem {
+  id: string;
+  type: TickerItemType;
+  text: string;
+  emoji?: string;
+  link?: string;
+  verifiedShop?: string;
+  badge?: string;
+  termsUrl?: string;
+  endsAtMs?: number | null;
+  isCampaignAuto?: boolean;
+}
+
+export interface PublicTickerPayload {
+  enabled: boolean;
+  speedSeconds: number;
+  maxItems: number;
+  items: ResolvedTickerItem[];
+  generatedAt: number;
 }
 
 export interface UserSettings {

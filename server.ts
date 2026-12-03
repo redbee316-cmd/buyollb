@@ -11,6 +11,7 @@ import type {
   GiftCatalogItem,
   GroupMember,
   Product,
+  PublicTickerPayload,
   Role,
 } from './src/types/buyoll.ts';
 import { askProductAdvisor } from './server/gemini.ts';
@@ -24,6 +25,12 @@ import {
   resolveProductCampaignPricing,
   validateAndNormalizeProductOptions,
 } from './shared/promotions.ts';
+import {
+  DEFAULT_TICKER_SETTINGS,
+  buildPublicTicker,
+  validateAndNormalizeTickerItem,
+  validateTickerSettings,
+} from './shared/ticker.ts';
 import {
   AUTH_MAX_USERNAME,
   AUTH_MIN_PASSWORD,
@@ -64,6 +71,7 @@ import {
   getScopedAiHistory,
   getSessionRecord,
   getUserSettings,
+  getVerifiedShops,
   hashPassword,
   inst,
   isGroupModerator,
@@ -1166,6 +1174,30 @@ async function startServer() {
   });
 
   // ---------- STATE SYNC ----------
+
+  let publicTickerCache: { payload: PublicTickerPayload; expiresAt: number } | null = null;
+  function invalidateTickerCache() {
+    publicTickerCache = null;
+  }
+
+  app.get('/api/ticker', (_req, res) => {
+    const now = Date.now();
+    res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=30');
+    if (publicTickerCache && publicTickerCache.expiresAt > now) {
+      res.json(publicTickerCache.payload);
+      return;
+    }
+    const db = getDb();
+    const payload = buildPublicTicker({
+      tickerItems: db.tickerItems,
+      tickerSettings: db.tickerSettings,
+      campaignSettings: db.campaignSettings,
+      verifiedShops: getVerifiedShops(db),
+      nowMs: now,
+    });
+    publicTickerCache = { payload, expiresAt: now + 60_000 };
+    res.json(payload);
+  });
 
   app.get('/api/shop', (_req, res) => {
     const db = getDb();
@@ -3811,6 +3843,8 @@ async function startServer() {
         ? db.sus.filter((x) => x !== merchant)
         : [...db.sus, merchant];
       saveDb();
+      invalidateTickerCache();
+      broadcastRealtimeUpdate('ticker_updated');
       res.json({ state: buildClientState(db, req.session!) });
     }
   );
@@ -3947,13 +3981,188 @@ async function startServer() {
       }
 
       saveDb();
+      invalidateTickerCache();
       broadcastRealtimeUpdate('campaigns_updated');
+      broadcastRealtimeUpdate('ticker_updated');
+      res.json({ state: buildClientState(db, req.session!) });
+    }
+  );
+
+  // ---------- ADMIN PROMOTIONS TICKER MANAGEMENT ----------
+
+  app.get(
+    '/api/admin/ticker',
+    requireAuth,
+    requireRole('admin'),
+    (req: AuthedRequest, res) => {
+      const db = getDb();
+      res.json({
+        tickerSettings: db.tickerSettings || { ...DEFAULT_TICKER_SETTINGS },
+        tickerItems: (db.tickerItems || []).slice().sort((a, b) => a.priority - b.priority),
+        verifiedShops: getVerifiedShops(db),
+        state: buildClientState(db, req.session!),
+      });
+    }
+  );
+
+  app.put(
+    '/api/admin/ticker/settings',
+    requireAuth,
+    requireRole('admin'),
+    (req: AuthedRequest, res) => {
+      const db = getDb();
+      const validated = validateTickerSettings(req.body);
+      if (validated.error || !validated.settings) {
+        res.status(400).json({ error: validated.error || 'Invalid ticker settings.' });
+        return;
+      }
+      db.tickerSettings = validated.settings;
+      saveDb();
+      invalidateTickerCache();
+      broadcastRealtimeUpdate('ticker_updated');
+      res.json({
+        tickerSettings: db.tickerSettings,
+        state: buildClientState(db, req.session!),
+      });
+    }
+  );
+
+  app.post(
+    '/api/admin/ticker/items',
+    requireAuth,
+    requireRole('admin'),
+    (req: AuthedRequest, res) => {
+      const db = getDb();
+      db.tickerItems = db.tickerItems || [];
+      const validated = validateAndNormalizeTickerItem(req.body, {
+        verifiedShops: getVerifiedShops(db),
+        defaultPriority: db.tickerItems.length + 1,
+      });
+      if (validated.error || !validated.item) {
+        res.status(400).json({ error: validated.error || 'Invalid ticker item.' });
+        return;
+      }
+      const nowIso = new Date().toISOString();
+      const created = {
+        ...validated.item,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      db.tickerItems.push(created);
+      db.tickerItems.sort((a, b) => a.priority - b.priority);
+      saveDb();
+      invalidateTickerCache();
+      broadcastRealtimeUpdate('ticker_updated');
+      res.status(201).json({
+        item: created,
+        state: buildClientState(db, req.session!),
+      });
+    }
+  );
+
+  app.put(
+    '/api/admin/ticker/items/:id',
+    requireAuth,
+    requireRole('admin'),
+    (req: AuthedRequest, res) => {
+      const db = getDb();
+      db.tickerItems = db.tickerItems || [];
+      const id = String(req.params.id || '').trim();
+      const idx = db.tickerItems.findIndex((item) => item.id === id);
+      if (idx === -1) {
+        res.status(404).json({ error: 'Ticker item not found.' });
+        return;
+      }
+      const existing = db.tickerItems[idx];
+      const validated = validateAndNormalizeTickerItem(req.body, {
+        verifiedShops: getVerifiedShops(db),
+        existingId: existing.id,
+        defaultPriority: existing.priority,
+      });
+      if (validated.error || !validated.item) {
+        res.status(400).json({ error: validated.error || 'Invalid ticker item.' });
+        return;
+      }
+      const updated = {
+        ...validated.item,
+        createdAt: existing.createdAt || new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+      db.tickerItems[idx] = updated;
+      db.tickerItems.sort((a, b) => a.priority - b.priority);
+      saveDb();
+      invalidateTickerCache();
+      broadcastRealtimeUpdate('ticker_updated');
+      res.json({
+        item: updated,
+        state: buildClientState(db, req.session!),
+      });
+    }
+  );
+
+  app.delete(
+    '/api/admin/ticker/items/:id',
+    requireAuth,
+    requireRole('admin'),
+    (req: AuthedRequest, res) => {
+      const db = getDb();
+      db.tickerItems = db.tickerItems || [];
+      const id = String(req.params.id || '').trim();
+      const before = db.tickerItems.length;
+      db.tickerItems = db.tickerItems.filter((item) => item.id !== id);
+      if (db.tickerItems.length === before) {
+        res.status(404).json({ error: 'Ticker item not found.' });
+        return;
+      }
+      db.tickerItems
+        .sort((a, b) => a.priority - b.priority)
+        .forEach((item, index) => {
+          item.priority = index + 1;
+        });
+      saveDb();
+      invalidateTickerCache();
+      broadcastRealtimeUpdate('ticker_updated');
+      res.json({ state: buildClientState(db, req.session!) });
+    }
+  );
+
+  app.post(
+    '/api/admin/ticker/reorder',
+    requireAuth,
+    requireRole('admin'),
+    (req: AuthedRequest, res) => {
+      const db = getDb();
+      db.tickerItems = db.tickerItems || [];
+      const orderedIds = Array.isArray(req.body?.orderedIds)
+        ? (req.body.orderedIds as unknown[]).map((v) => String(v))
+        : null;
+      if (!orderedIds || orderedIds.length === 0) {
+        res.status(400).json({ error: 'Provide orderedIds array to reorder ticker items.' });
+        return;
+      }
+      const rank = new Map<string, number>();
+      orderedIds.forEach((id, i) => {
+        if (!rank.has(id)) rank.set(id, i + 1);
+      });
+      let nextTail = orderedIds.length + 1;
+      db.tickerItems.forEach((item) => {
+        item.priority = rank.get(item.id) ?? nextTail++;
+      });
+      db.tickerItems.sort((a, b) => a.priority - b.priority);
+      db.tickerItems.forEach((item, idx) => {
+        item.priority = idx + 1;
+      });
+      saveDb();
+      invalidateTickerCache();
+      broadcastRealtimeUpdate('ticker_updated');
       res.json({ state: buildClientState(db, req.session!) });
     }
   );
 
   app.post('/api/demo/reset', requireAuth, (req: AuthedRequest, res) => {
     const db = resetDemoDb(true);
+    invalidateTickerCache();
+    broadcastRealtimeUpdate('ticker_updated');
     res.json({ state: buildClientState(db, req.session!) });
   });
 

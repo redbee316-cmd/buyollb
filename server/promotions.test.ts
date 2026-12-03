@@ -15,7 +15,7 @@ import {
   validateAndNormalizeProductOptions,
 } from '../shared/promotions.ts';
 import type { CampaignWindowConfig, OrderRecord, Product } from '../src/types/buyoll.ts';
-import { applyAdditiveMigrations } from './migrations.ts';
+import { ADDITIVE_MIGRATION_IDS, applyAdditiveMigrations } from './migrations.ts';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'buyoll-promos-test-'));
 process.env.DATA_DIR = tmpDir;
@@ -67,7 +67,7 @@ describe('Buyoll promotions, shipping, free gifts & migrations', () => {
     };
 
     const first = applyAdditiveMigrations(rawDb);
-    assert.equal(first.appliedNow.length, 3);
+    assert.equal(first.appliedNow.length, ADDITIVE_MIGRATION_IDS.length);
     assert.ok(first.db.campaignSettings);
     assert.equal(first.db.giftCatalog?.length, DEFAULT_GIFT_CATALOG.length);
     assert.deepEqual(first.db.orders, []);
@@ -75,7 +75,7 @@ describe('Buyoll promotions, shipping, free gifts & migrations', () => {
 
     const second = applyAdditiveMigrations(first.db);
     assert.equal(second.appliedNow.length, 0);
-    assert.equal(second.db.migrationsApplied?.length, 3);
+    assert.equal(second.db.migrationsApplied?.length, ADDITIVE_MIGRATION_IDS.length);
   });
 
   it('evaluates annual recurring MM-DD campaign windows and year-wrapping windows accurately', () => {

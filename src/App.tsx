@@ -11,6 +11,7 @@ import { OnboardingModal } from './components/OnboardingModal';
 import { OfflineIndicator } from './components/PWAInstallButton';
 import { PriceAlertModal } from './components/PriceAlertModal';
 import { ProductAIModal } from './components/ProductAIModal';
+import { resetClientTickerCache, usePublicTicker } from './components/PromotionsTicker';
 import { SearchModal } from './components/SearchModal';
 import { BottomNav, Header } from './components/SharedViews';
 import { defState, type PromoTierId } from './utils/defaults';
@@ -32,7 +33,10 @@ import type {
   MyGroupEntry,
   Product,
   ProductCampaignsConfig,
+  ResolvedTickerItem,
   Tab,
+  TickerItem,
+  TickerSettings,
   UserSettings,
 } from './types/buyoll';
 import { K, inst } from './utils/format';
@@ -52,7 +56,13 @@ export default function App() {
   const [loggingOut, setLoggingOut] = useState(false);
   const [sessionStatus, setSessionStatus] = useState<'checking' | 'waking' | 'ready'>('checking');
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [tickerRefreshSeq, setTickerRefreshSeq] = useState(0);
+  const [requestedPromoFilter, setRequestedPromoFilter] = useState<{
+    filter: 'all' | 'free_shipping' | 'black_friday' | 'cyber_monday';
+    seq: number;
+  } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const tickerPayload = usePublicTicker(tickerRefreshSeq);
 
   const effectiveSettings: UserSettings = state.role
     ? state.settings || DEFAULT_USER_SETTINGS
@@ -131,6 +141,10 @@ export default function App() {
       try {
         const parsed = JSON.parse(event.data) as { type?: string };
         if (parsed?.type && parsed.type !== 'connected') {
+          if (parsed.type === 'ticker_updated' || parsed.type === 'campaigns_updated') {
+            resetClientTickerCache();
+            setTickerRefreshSeq((s) => s + 1);
+          }
           api
             .fetchState()
             .then((next) => {
@@ -800,12 +814,151 @@ export default function App() {
       try {
         const next = await api.adminSaveCampaigns(payload);
         syncServerState(next);
+        resetClientTickerCache();
+        setTickerRefreshSeq((s) => s + 1);
         showToast('Seasonal campaigns & gift catalog updated');
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Could not update campaigns');
       }
     },
     [showToast, syncServerState]
+  );
+
+  const handleSaveTickerSettings = useCallback(
+    async (settings: TickerSettings): Promise<string | void> => {
+      try {
+        const next = await api.adminSaveTickerSettings(settings);
+        syncServerState(next);
+        resetClientTickerCache();
+        setTickerRefreshSeq((s) => s + 1);
+        showToast('Ticker settings saved');
+      } catch (err) {
+        return err instanceof Error ? err.message : 'Could not save ticker settings';
+      }
+    },
+    [showToast, syncServerState]
+  );
+
+  const handleCreateTickerItem = useCallback(
+    async (item: Omit<TickerItem, 'id'>): Promise<string | void> => {
+      try {
+        const next = await api.adminCreateTickerItem(item);
+        syncServerState(next);
+        resetClientTickerCache();
+        setTickerRefreshSeq((s) => s + 1);
+        showToast('Ticker item added');
+      } catch (err) {
+        return err instanceof Error ? err.message : 'Could not create ticker item';
+      }
+    },
+    [showToast, syncServerState]
+  );
+
+  const handleUpdateTickerItem = useCallback(
+    async (id: string, item: Omit<TickerItem, 'id'>): Promise<string | void> => {
+      try {
+        const next = await api.adminUpdateTickerItem(id, item);
+        syncServerState(next);
+        resetClientTickerCache();
+        setTickerRefreshSeq((s) => s + 1);
+        showToast('Ticker item updated');
+      } catch (err) {
+        return err instanceof Error ? err.message : 'Could not update ticker item';
+      }
+    },
+    [showToast, syncServerState]
+  );
+
+  const handleDeleteTickerItem = useCallback(
+    async (id: string): Promise<string | void> => {
+      try {
+        const next = await api.adminDeleteTickerItem(id);
+        syncServerState(next);
+        resetClientTickerCache();
+        setTickerRefreshSeq((s) => s + 1);
+        showToast('Ticker item removed');
+      } catch (err) {
+        return err instanceof Error ? err.message : 'Could not delete ticker item';
+      }
+    },
+    [showToast, syncServerState]
+  );
+
+  const handleReorderTickerItems = useCallback(
+    async (orderedIds: string[]): Promise<string | void> => {
+      try {
+        const next = await api.adminReorderTickerItems(orderedIds);
+        syncServerState(next);
+        resetClientTickerCache();
+        setTickerRefreshSeq((s) => s + 1);
+        showToast('Ticker order updated');
+      } catch (err) {
+        return err instanceof Error ? err.message : 'Could not reorder ticker items';
+      }
+    },
+    [showToast, syncServerState]
+  );
+
+  const handleTickerNavigate = useCallback(
+    (link: string, item: ResolvedTickerItem) => {
+      const scrollToCatalog = () => {
+        window.setTimeout(() => {
+          document.getElementById('pf')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }, 60);
+      };
+
+      if (link === '#groups') {
+        go('groups', null, null);
+        return;
+      }
+      if (link === '#black-friday') {
+        setState((prev) => ({ ...prev, tab: 'home', view: null, sel: null, mf: 'All', cf: 'All' }));
+        setRequestedPromoFilter({ filter: 'black_friday', seq: Date.now() });
+        scrollToCatalog();
+        return;
+      }
+      if (link === '#cyber-monday') {
+        setState((prev) => ({ ...prev, tab: 'home', view: null, sel: null, mf: 'All', cf: 'All' }));
+        setRequestedPromoFilter({ filter: 'cyber_monday', seq: Date.now() });
+        scrollToCatalog();
+        return;
+      }
+      if (link.startsWith('#shop:')) {
+        const rawShop = decodeURIComponent(link.slice('#shop:'.length)).trim();
+        if (rawShop) {
+          setState((prev) => ({
+            ...prev,
+            tab: 'home',
+            view: null,
+            sel: null,
+            mf: rawShop,
+            cf: 'All',
+            q: '',
+          }));
+          setRequestedPromoFilter({ filter: 'all', seq: Date.now() });
+          scrollToCatalog();
+          return;
+        }
+      }
+      if (item.verifiedShop) {
+        setState((prev) => ({
+          ...prev,
+          tab: 'home',
+          view: null,
+          sel: null,
+          mf: item.verifiedShop!,
+          cf: 'All',
+          q: '',
+        }));
+        setRequestedPromoFilter({ filter: 'all', seq: Date.now() });
+        scrollToCatalog();
+        return;
+      }
+      setState((prev) => ({ ...prev, tab: 'home', view: null, sel: null, mf: 'All', cf: 'All' }));
+      setRequestedPromoFilter({ filter: 'all', seq: Date.now() });
+      scrollToCatalog();
+    },
+    [go]
   );
 
   const handleUpdateProductTill = useCallback(
@@ -913,6 +1066,8 @@ export default function App() {
         tab={state.tab}
         view={state.view}
         unreadCount={unreadCount}
+        tickerPayload={tickerPayload}
+        onTickerNavigate={handleTickerNavigate}
         onGo={go}
         onBell={() => void handleOpenNotifications()}
       />
@@ -996,6 +1151,7 @@ export default function App() {
             onAuthenticated={handleAuthenticated}
             onToast={showToast}
             onRequireAuth={handleRequireAuth}
+            requestedPromoFilter={requestedPromoFilter}
           />
         )}
 
@@ -1119,6 +1275,11 @@ export default function App() {
                 .catch((e) => showToast(e instanceof Error ? e.message : 'Failed'))
             }
             onSaveCampaigns={handleAdminSaveCampaigns}
+            onSaveTickerSettings={handleSaveTickerSettings}
+            onCreateTickerItem={handleCreateTickerItem}
+            onUpdateTickerItem={handleUpdateTickerItem}
+            onDeleteTickerItem={handleDeleteTickerItem}
+            onReorderTickerItems={handleReorderTickerItems}
             onToggleWishlist={(pid) => void handleToggleWishlist(pid)}
             settings={effectiveSettings}
             savingSettings={savingSettings}

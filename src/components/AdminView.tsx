@@ -9,9 +9,12 @@ import type {
   RevenueCategory,
   RevenueEntry,
   Tab,
+  TickerItem,
+  TickerSettings,
   UserSettings,
 } from '../types/buyoll';
 import { BM, K, dn } from '../utils/format';
+import { AdminTickerPanel } from './AdminTickerPanel';
 import { PageTop, ProductThumb, ProfileView, WishlistView } from './SharedViews';
 import type { AuthModalMode } from './LoginView';
 
@@ -37,6 +40,11 @@ interface AdminViewProps {
     campaignSettings?: CampaignSettings;
     giftCatalog?: GiftCatalogItem[];
   }) => Promise<void> | void;
+  onSaveTickerSettings?: (settings: TickerSettings) => Promise<string | void> | void;
+  onCreateTickerItem?: (item: Omit<TickerItem, 'id'>) => Promise<string | void> | void;
+  onUpdateTickerItem?: (id: string, item: Omit<TickerItem, 'id'>) => Promise<string | void> | void;
+  onDeleteTickerItem?: (id: string) => Promise<string | void> | void;
+  onReorderTickerItems?: (orderedIds: string[]) => Promise<string | void> | void;
   onToggleWishlist: (pid: number) => void;
   onAuthenticated: (state: AppState) => void;
   onToast: (msg: string) => void;
@@ -65,6 +73,11 @@ export const AdminView: React.FC<AdminViewProps> = ({
   onRemoveProduct,
   onSaveSettings,
   onSaveCampaigns,
+  onSaveTickerSettings,
+  onCreateTickerItem,
+  onUpdateTickerItem,
+  onDeleteTickerItem,
+  onReorderTickerItems,
   onToggleWishlist,
   onAuthenticated,
   onToast,
@@ -783,6 +796,25 @@ export const AdminView: React.FC<AdminViewProps> = ({
             </button>
           </div>
         )}
+
+        {onSaveTickerSettings &&
+          onCreateTickerItem &&
+          onUpdateTickerItem &&
+          onDeleteTickerItem &&
+          onReorderTickerItems && (
+            <AdminTickerPanel
+              tickerItems={state.tickerItems || []}
+              tickerSettings={state.tickerSettings}
+              verifiedShops={state.verifiedShops || merchants}
+              campaignSettings={state.campaignSettings || DEFAULT_CAMPAIGN_SETTINGS}
+              onSaveTickerSettings={onSaveTickerSettings}
+              onCreateTickerItem={onCreateTickerItem}
+              onUpdateTickerItem={onUpdateTickerItem}
+              onDeleteTickerItem={onDeleteTickerItem}
+              onReorderTickerItems={onReorderTickerItems}
+              onToast={onToast}
+            />
+          )}
 
         <div className="card mu">
           Loan commission: 5% deducted once per disbursed loan · Merchant Plans: KSh 250 / 750 / 1,500

@@ -26,6 +26,8 @@ import type {
   RevenueCategory,
   RevenueEntry,
   Role,
+  TickerItem,
+  TickerSettings,
   TransactionItem,
   UserSettings,
 } from '../src/types/buyoll.ts';
@@ -35,6 +37,7 @@ import {
   evaluateFreeGift,
   resolveProductCampaignPricing,
 } from '../shared/promotions.ts';
+import { DEFAULT_TICKER_SETTINGS } from '../shared/ticker.ts';
 import { applyAdditiveMigrations } from './migrations.ts';
 import {
   BM,
@@ -149,6 +152,8 @@ export interface ServerDatabase {
   campaignSettings?: CampaignSettings;
   giftCatalog?: GiftCatalogItem[];
   orders?: OrderRecord[];
+  tickerItems?: TickerItem[];
+  tickerSettings?: TickerSettings;
   migrationsApplied?: string[];
 }
 
@@ -347,6 +352,8 @@ function createInitialDb(preserveAdmin?: { salt: string; hash: string; canonical
     },
     giftCatalog: DEFAULT_GIFT_CATALOG.map((g) => ({ ...g })),
     orders: [],
+    tickerItems: [],
+    tickerSettings: { ...DEFAULT_TICKER_SETTINGS },
     migrationsApplied: [],
   };
 }
@@ -1207,7 +1214,35 @@ export function buildClientState(
       if (session.role === 'member') return o.userId ? o.userId === session.userId : o.buyerName === session.name;
       return false;
     }),
+    tickerItems:
+      session.role === 'admin'
+        ? (db.tickerItems || []).slice().sort((a, b) => a.priority - b.priority)
+        : undefined,
+    tickerSettings:
+      session.role === 'admin'
+        ? db.tickerSettings || { ...DEFAULT_TICKER_SETTINGS }
+        : undefined,
+    verifiedShops: session.role === 'admin' ? getVerifiedShops(db) : undefined,
   };
+}
+
+export function getVerifiedShops(db: ServerDatabase): string[] {
+  const suspended = new Set((db.sus || []).map((s) => s.toLowerCase()));
+  const shops = new Set<string>();
+  const merchantsDb = getMerchantsDb();
+  for (const m of merchantsDb.users) {
+    const storeName = (m.merchantName || m.name || '').trim();
+    if (storeName && !suspended.has(storeName.toLowerCase())) {
+      shops.add(storeName);
+    }
+  }
+  for (const p of db.products) {
+    const storeName = (p.m || '').trim();
+    if (storeName && !suspended.has(storeName.toLowerCase())) {
+      shops.add(storeName);
+    }
+  }
+  return Array.from(shops).sort((a, b) => a.localeCompare(b));
 }
 
 export function buildPublicShopState(db: ServerDatabase): AppState {

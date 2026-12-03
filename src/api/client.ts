@@ -7,7 +7,10 @@ import type {
   GiftCatalogItem,
   OrderRecord,
   ProductCampaignsConfig,
+  PublicTickerPayload,
   Role,
+  TickerItem,
+  TickerSettings,
   UserSettings,
 } from '../types/buyoll';
 
@@ -695,6 +698,40 @@ export const api = {
     apiFetch<{ state: AppState }>('/api/admin/campaigns', {
       method: 'PUT',
       body: JSON.stringify(payload),
+    }).then((r) => r.state),
+
+  fetchPublicTicker: () => apiFetch<PublicTickerPayload>('/api/ticker'),
+
+  adminSaveTickerSettings: (payload: TickerSettings) =>
+    apiFetch<{ tickerSettings: TickerSettings; state: AppState }>('/api/admin/ticker/settings', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }).then((r) => r.state),
+
+  adminCreateTickerItem: (payload: Omit<TickerItem, 'id'>) =>
+    apiFetch<{ item: TickerItem; state: AppState }>('/api/admin/ticker/items', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }).then((r) => r.state),
+
+  adminUpdateTickerItem: (id: string, payload: Omit<TickerItem, 'id'>) =>
+    apiFetch<{ item: TickerItem; state: AppState }>(
+      `/api/admin/ticker/items/${encodeURIComponent(id)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }
+    ).then((r) => r.state),
+
+  adminDeleteTickerItem: (id: string) =>
+    apiFetch<{ state: AppState }>(`/api/admin/ticker/items/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }).then((r) => r.state),
+
+  adminReorderTickerItems: (orderedIds: string[]) =>
+    apiFetch<{ state: AppState }>('/api/admin/ticker/reorder', {
+      method: 'POST',
+      body: JSON.stringify({ orderedIds }),
     }).then((r) => r.state),
 
   getProductAiHistory: (pid: number) =>

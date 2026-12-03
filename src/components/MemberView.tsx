@@ -92,6 +92,10 @@ interface MemberViewProps {
   onAuthenticated: (state: AppState) => void;
   onToast: (msg: string) => void;
   onRequireAuth: (mode: AuthModalMode, msg?: string) => void;
+  requestedPromoFilter?: {
+    filter: 'all' | 'free_shipping' | 'black_friday' | 'cyber_monday';
+    seq: number;
+  } | null;
 }
 
 export const MemberView: React.FC<MemberViewProps> = ({
@@ -137,12 +141,18 @@ export const MemberView: React.FC<MemberViewProps> = ({
   onAuthenticated,
   onToast,
   onRequireAuth,
+  requestedPromoFilter,
 }) => {
   const { tab: t, view: v, sel } = state;
   const [groupQuery, setGroupQuery] = React.useState('');
   const [promoFilter, setPromoFilter] = React.useState<
     'all' | 'free_shipping' | 'black_friday' | 'cyber_monday'
   >('all');
+  React.useEffect(() => {
+    if (requestedPromoFilter) {
+      setPromoFilter(requestedPromoFilter.filter);
+    }
+  }, [requestedPromoFilter]);
   const [rulesDraft, setRulesDraft] = React.useState('');
   const [editingRulesKey, setEditingRulesKey] = React.useState<string | null>(null);
   const [lenderTransferAmounts, setLenderTransferAmounts] = React.useState<Record<number, string>>({});

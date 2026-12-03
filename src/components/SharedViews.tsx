@@ -1,10 +1,11 @@
 import React, { useState } from 'react';
 import { Heart, LogOut } from 'lucide-react';
-import type { AppState, Product, Role, Tab, UserSettings } from '../types/buyoll';
+import type { AppState, Product, PublicTickerPayload, ResolvedTickerItem, Role, Tab, UserSettings } from '../types/buyoll';
 import { K, dc } from '../utils/format';
 import { DEFAULT_USER_SETTINGS } from '../utils/settings';
 import type { AuthModalMode } from './LoginView';
 import { BuyollProfileAuth } from './BuyollProfileAuth';
+import { PromotionsTicker } from './PromotionsTicker';
 import { PWAInstallButton } from './PWAInstallButton';
 
 export const NAV_ITEMS: Record<Role, Array<[Tab, string, string]>> = {
@@ -124,6 +125,8 @@ export const Header: React.FC<{
   tab: Tab;
   view: string | null;
   unreadCount: number;
+  tickerPayload?: PublicTickerPayload | null;
+  onTickerNavigate?: (link: string, item: ResolvedTickerItem) => void;
   onGo: (tab: Tab, view?: string | null, sel?: string | number | null) => void;
   onBell: () => void;
 }> = ({
@@ -132,98 +135,168 @@ export const Header: React.FC<{
   tab,
   view,
   unreadCount,
+  tickerPayload = null,
+  onTickerNavigate,
   onGo,
   onBell,
 }) => {
   const items = NAV_ITEMS[role || 'member'];
   const isProfileActive = tab === 'profile' && !view;
+  const [termsModalItem, setTermsModalItem] = useState<ResolvedTickerItem | null>(null);
+
+  const handleTickerNavigate = (link: string, item: ResolvedTickerItem) => {
+    if (onTickerNavigate) {
+      onTickerNavigate(link, item);
+      return;
+    }
+    onGo('home', null, null);
+  };
 
   return (
-    <header className="hdr">
-      <button
-        type="button"
-        onClick={() => onGo('home')}
-        aria-label="Buyoll Home"
-        style={{
-          background: '#fff',
-          border: '1px solid rgba(255, 115, 29, 0.25)',
-          borderRadius: '8px',
-          padding: '2px 8px',
-          cursor: 'pointer',
-          display: 'inline-flex',
-          alignItems: 'center',
-          flexShrink: 0,
-        }}
-      >
-        <img
-          src={`${import.meta.env.BASE_URL}assets/aistudio/Buyoll_Shopping_Cart_Logo_23c2cc30.png`}
-          alt="Buyoll"
-          style={{ height: '30px', width: 'auto', display: 'block', objectFit: 'contain' }}
-        />
-      </button>
-
-      <div className="dn">
-        {items.map(([k, i, l]) => (
-          <a key={k} className={tab === k && !view ? 'on' : ''} onClick={() => onGo(k)}>
-            <i>{i}</i> {l}
-          </a>
-        ))}
-      </div>
-
-      <div
-        style={{
-          marginLeft: 'auto',
-          display: 'flex',
-          alignItems: 'center',
-          gap: '10px',
-          flexShrink: 0,
-        }}
-      >
-        <PWAInstallButton />
+    <>
+      <header className="hdr">
         <button
           type="button"
-          className="bell"
-          onClick={onBell}
-          aria-label="Private Notifications"
-          title="Private Notifications"
+          onClick={() => onGo('home')}
+          aria-label="Buyoll Home"
           style={{
-            background: 'rgba(255, 255, 255, 0.72)',
-            border: '1px solid rgba(255, 102, 0, 0.3)',
-            borderRadius: '10px',
-            color: '#231409',
-            padding: '4px 8px',
-            display: 'inline-flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-          }}
-        >
-          🔔{unreadCount > 0 && <i>{unreadCount}</i>}
-        </button>
-
-        <button
-          type="button"
-          onClick={() => onGo('profile')}
-          aria-label="Open Profile, Login, Sign Up, and Settings"
-          style={{
-            background: isProfileActive ? '#ff5500' : 'rgba(255, 255, 255, 0.85)',
-            color: isProfileActive ? '#fff' : '#231409',
-            border: '1px solid rgba(255, 102, 0, 0.35)',
-            borderRadius: '10px',
-            padding: '6px 12px',
-            fontSize: '13px',
-            fontWeight: 700,
+            background: '#fff',
+            border: '1px solid rgba(255, 115, 29, 0.25)',
+            borderRadius: '8px',
+            padding: '2px 8px',
             cursor: 'pointer',
             display: 'inline-flex',
             alignItems: 'center',
-            gap: '6px',
             flexShrink: 0,
           }}
         >
-          <span>👤</span>
-          <span>Profile{role ? ` · ${name}` : ''}</span>
+          <img
+            src={`${import.meta.env.BASE_URL}assets/aistudio/Buyoll_Shopping_Cart_Logo_23c2cc30.png`}
+            alt="Buyoll"
+            style={{ height: '30px', width: 'auto', display: 'block', objectFit: 'contain' }}
+          />
         </button>
-      </div>
-    </header>
+
+        <div className="dn">
+          {items.map(([k, i, l]) => (
+            <a key={k} className={tab === k && !view ? 'on' : ''} onClick={() => onGo(k)}>
+              <i>{i}</i> {l}
+            </a>
+          ))}
+        </div>
+
+        <PromotionsTicker
+          payload={tickerPayload}
+          variant="desktop"
+          onInternalNavigate={handleTickerNavigate}
+          onOpenTermsModal={(item) => setTermsModalItem(item)}
+        />
+
+        <div
+          style={{
+            marginLeft: 'auto',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '10px',
+            flexShrink: 0,
+          }}
+        >
+          <PWAInstallButton />
+          <button
+            type="button"
+            className="bell"
+            onClick={onBell}
+            aria-label="Private Notifications"
+            title="Private Notifications"
+            style={{
+              background: 'rgba(255, 255, 255, 0.72)',
+              border: '1px solid rgba(255, 102, 0, 0.3)',
+              borderRadius: '10px',
+              color: '#231409',
+              padding: '4px 8px',
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            🔔{unreadCount > 0 && <i>{unreadCount}</i>}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onGo('profile')}
+            aria-label="Open Profile, Login, Sign Up, and Settings"
+            style={{
+              background: isProfileActive ? '#ff5500' : 'rgba(255, 255, 255, 0.85)',
+              color: isProfileActive ? '#fff' : '#231409',
+              border: '1px solid rgba(255, 102, 0, 0.35)',
+              borderRadius: '10px',
+              padding: '6px 12px',
+              fontSize: '13px',
+              fontWeight: 700,
+              cursor: 'pointer',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '6px',
+              flexShrink: 0,
+            }}
+          >
+            <span>👤</span>
+            <span>Profile{role ? ` · ${name}` : ''}</span>
+          </button>
+        </div>
+      </header>
+
+      <PromotionsTicker
+        payload={tickerPayload}
+        variant="mobile"
+        onInternalNavigate={handleTickerNavigate}
+        onOpenTermsModal={(item) => setTermsModalItem(item)}
+      />
+
+      {termsModalItem && (
+        <div
+          className="mod"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Promotion Terms and Conditions"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setTermsModalItem(null);
+          }}
+        >
+          <div>
+            <h3>📜 Promotion Terms &amp; Conditions</h3>
+            <div className="card" style={{ marginTop: '10px', background: '#fff7ed', borderColor: '#fed7aa' }}>
+              <b>{termsModalItem.text}</b>
+              {termsModalItem.verifiedShop && (
+                <div className="mu" style={{ marginTop: '4px' }}>
+                  Participating Verified Shop: <b>{termsModalItem.verifiedShop}</b>
+                </div>
+              )}
+              {termsModalItem.termsUrl && (
+                <div className="mu" style={{ marginTop: '4px' }}>
+                  Reference: <code>{termsModalItem.termsUrl}</code>
+                </div>
+              )}
+            </div>
+            <p className="mu" style={{ lineHeight: 1.55, marginTop: '8px' }}>
+              Participation in prize draws or promotional giveaways on Buyoll is subject to verified
+              purchase eligibility and applicable promotional rules in Kenya, Uganda, Tanzania, and
+              Rwanda. Entries do not guarantee a win; winners are selected strictly according to the
+              official promotion terms.
+            </p>
+            <button
+              type="button"
+              className="btn y bl"
+              style={{ marginTop: '12px' }}
+              onClick={() => setTermsModalItem(null)}
+            >
+              Close
+            </button>
+          </div>
+        </div>
+      )}
+    </>
   );
 };
 
