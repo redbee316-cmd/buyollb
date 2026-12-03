@@ -76,7 +76,14 @@ export interface StoredSession {
 
 export interface AuthAuditEntry {
   id: string;
-  event: 'SIGNUP' | 'LOGIN_SUCCESS' | 'LOGIN_FAILURE' | 'LOGIN_LOCKOUT' | 'PASSWORD_RESET';
+  event:
+    | 'SIGNUP'
+    | 'LOGIN_SUCCESS'
+    | 'LOGIN_FAILURE'
+    | 'LOGIN_LOCKOUT'
+    | 'PASSWORD_RESET'
+    | 'LOGOUT'
+    | 'LOGOUT_ALL';
   role: Role;
   identifier: string;
   userId?: string;
@@ -819,11 +826,35 @@ export function deleteSessionRecord(jti: string) {
   if (db.sessions && db.sessions[jti]) {
     delete db.sessions[jti];
   }
-  db.revokedTokens.push(jti);
+  if (!db.revokedTokens.includes(jti)) {
+    db.revokedTokens.push(jti);
+  }
   if (db.revokedTokens.length > 500) {
     db.revokedTokens = db.revokedTokens.slice(-500);
   }
   saveDb();
+}
+
+export function deleteAllUserSessions(userId: string): number {
+  const db = getDb();
+  db.sessions = db.sessions || {};
+  let removed = 0;
+  for (const [jti, sess] of Object.entries(db.sessions)) {
+    if (sess && sess.userId === userId) {
+      delete db.sessions[jti];
+      if (!db.revokedTokens.includes(jti)) {
+        db.revokedTokens.push(jti);
+      }
+      removed += 1;
+    }
+  }
+  if (db.revokedTokens.length > 500) {
+    db.revokedTokens = db.revokedTokens.slice(-500);
+  }
+  if (removed > 0) {
+    saveDb();
+  }
+  return removed;
 }
 
 export function resetDemoDb(keepAdmin = true) {

@@ -64,6 +64,7 @@ function canRetryTransientRequest(url: string, method: string, headers: Record<s
   if (headers['Idempotency-Key'] || headers['idempotency-key']) return true;
   return (
     url === '/api/auth/login' ||
+    url === '/api/auth/logout' ||
     url === '/api/auth/admin-login' ||
     url === '/api/auth/admin-claim' ||
     url === '/api/auth/forgot-password/verify'
@@ -304,11 +305,19 @@ export const api = {
       }
     ),
 
-  logout: async () => {
+  logout: async (allDevices = false): Promise<{ ok: boolean; revokedAll?: boolean; state?: AppState }> => {
     try {
-      await apiFetch('/api/auth/logout', { method: 'POST' });
+      const res = await apiFetch<{ ok: boolean; revokedAll?: boolean; state?: AppState }>(
+        '/api/auth/logout',
+        {
+          method: 'POST',
+          body: JSON.stringify({ allDevices }),
+        }
+      );
+      return res;
     } catch {
       // clear client memory token even if server is temporarily unreachable
+      return { ok: false };
     } finally {
       setAuthToken(null);
     }

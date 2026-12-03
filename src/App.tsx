@@ -37,6 +37,7 @@ export default function App() {
   const [priceAlerts, setPriceAlerts] = useState<PriceAlert[]>(() => loadPriceAlerts());
   const [guestSettings, setGuestSettings] = useState<UserSettings>(() => loadGuestSettings());
   const [savingSettings, setSavingSettings] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
   const [sessionStatus, setSessionStatus] = useState<'checking' | 'waking' | 'ready'>('checking');
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -196,23 +197,39 @@ export default function App() {
     });
   }, []);
 
-  const handleLogout = useCallback(async () => {
-    await api.logout();
-    setModal(null);
-    setAuthModalMode(null);
-    try {
-      const publicShop = await api.fetchPublicShop();
-      setState({
-        ...publicShop,
-        tab: 'home',
-        view: null,
-        sel: null,
-      });
-    } catch {
-      setState({ ...defState(), role: null, name: 'Guest', tab: 'home', view: null, sel: null });
-    }
-    showToast('Logged out');
-  }, [showToast]);
+  const handleLogout = useCallback(
+    async (allDevices = false) => {
+      if (loggingOut) return;
+      setLoggingOut(true);
+      try {
+        const res = await api.logout(allDevices);
+        setModal(null);
+        setAuthModalMode(null);
+        let publicShop = res.state;
+        if (!publicShop) {
+          try {
+            publicShop = await api.fetchPublicShop();
+          } catch {
+            publicShop = undefined;
+          }
+        }
+        if (publicShop) {
+          setState({
+            ...publicShop,
+            tab: 'home',
+            view: null,
+            sel: null,
+          });
+        } else {
+          setState({ ...defState(), role: null, name: 'Guest', tab: 'home', view: null, sel: null });
+        }
+        showToast(allDevices ? 'Logged out from all devices' : 'Logged out');
+      } finally {
+        setLoggingOut(false);
+      }
+    },
+    [loggingOut, showToast]
+  );
 
   const handleReset = useCallback(async () => {
     try {
@@ -880,7 +897,8 @@ export default function App() {
             onOpenCycleTracking={handleOpenCycleTracking}
             onOpenSettings={handleOpenSettings}
             onShowReport={() => showToast(`Report: ${state.tx.length} transactions`)}
-            onLogout={() => void handleLogout()}
+            loggingOut={loggingOut}
+            onLogout={(allDevices) => void handleLogout(allDevices)}
             onReset={() => void handleReset()}
             onAuthenticated={handleAuthenticated}
             onToast={showToast}
@@ -918,7 +936,8 @@ export default function App() {
             onToast={showToast}
             onAuthenticated={handleAuthenticated}
             onRequireAuth={handleRequireAuth}
-            onLogout={() => void handleLogout()}
+            loggingOut={loggingOut}
+            onLogout={(allDevices) => void handleLogout(allDevices)}
             onReset={() => void handleReset()}
           />
         )}
@@ -946,7 +965,8 @@ export default function App() {
             onAuthenticated={handleAuthenticated}
             onToast={showToast}
             onRequireAuth={handleRequireAuth}
-            onLogout={() => void handleLogout()}
+            loggingOut={loggingOut}
+            onLogout={(allDevices) => void handleLogout(allDevices)}
             onReset={() => void handleReset()}
           />
         )}
@@ -1012,7 +1032,8 @@ export default function App() {
             onAuthenticated={handleAuthenticated}
             onToast={showToast}
             onRequireAuth={handleRequireAuth}
-            onLogout={() => void handleLogout()}
+            loggingOut={loggingOut}
+            onLogout={(allDevices) => void handleLogout(allDevices)}
             onReset={() => void handleReset()}
           />
         )}

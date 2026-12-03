@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Heart } from 'lucide-react';
+import { Heart, LogOut } from 'lucide-react';
 import type { AppState, Product, Role, Tab, UserSettings } from '../types/buyoll';
 import { K, dc } from '../utils/format';
 import { DEFAULT_USER_SETTINGS } from '../utils/settings';
@@ -602,7 +602,8 @@ export const ProfileView: React.FC<{
   onAuthenticated: (state: AppState) => void;
   onToast: (msg: string) => void;
   onRequireAuth?: (mode: AuthModalMode, msg?: string) => void;
-  onLogout: () => void;
+  loggingOut?: boolean;
+  onLogout: (allDevices?: boolean) => void;
   onReset: () => void;
 }> = ({
   name,
@@ -619,6 +620,7 @@ export const ProfileView: React.FC<{
   onOpenAdminSettings,
   onAuthenticated,
   onToast,
+  loggingOut = false,
   onLogout,
   onReset,
 }) => (
@@ -635,7 +637,7 @@ export const ProfileView: React.FC<{
             </span>
           </div>
         </div>
-        <div className="row" style={{ flexWrap: 'wrap' }}>
+        <div className="row" style={{ flexWrap: 'wrap', gap: '8px' }}>
           {onOpenWishlist && (
             <button type="button" className="btn o sm" onClick={onOpenWishlist}>
               ❤️ My Wishlist ({wishlistCount})
@@ -647,6 +649,16 @@ export const ProfileView: React.FC<{
               {typeof walletBalance === 'number' ? ` (${K(walletBalance)})` : ''}
             </button>
           )}
+          <button
+            type="button"
+            className="btn sm"
+            disabled={loggingOut}
+            onClick={() => onLogout(false)}
+            aria-label="Log out of your Buyoll account"
+          >
+            <LogOut size={14} aria-hidden />
+            <span>{loggingOut ? 'Logging out...' : 'Log out'}</span>
+          </button>
         </div>
       </div>
 
@@ -670,15 +682,31 @@ export const ProfileView: React.FC<{
       <div className="bpa-settings-card">
         <h3>Session &amp; Security</h3>
         <p className="mu" style={{ margin: '4px 0 10px' }}>
-          Sign out of your private {role} session or reset demo marketplace data.
+          Signed in as <b>{name}</b> ({role}). End your current session or revoke access on all
+          devices cleanly on the server.
         </p>
-        <button type="button" className="btn bl" onClick={onLogout}>
-          Log out
+        <button
+          type="button"
+          className="btn bl"
+          disabled={loggingOut}
+          onClick={() => onLogout(false)}
+        >
+          {loggingOut ? 'Logging out...' : 'Log out'}
         </button>
         <button
           type="button"
           className="btn o bl"
           style={{ marginTop: '8px' }}
+          disabled={loggingOut}
+          onClick={() => onLogout(true)}
+        >
+          Log out from all devices
+        </button>
+        <button
+          type="button"
+          className="btn o bl"
+          style={{ marginTop: '8px' }}
+          disabled={loggingOut}
           onClick={onReset}
         >
           Reset demo data

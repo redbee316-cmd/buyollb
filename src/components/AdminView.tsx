@@ -27,7 +27,8 @@ interface AdminViewProps {
   onAuthenticated: (state: AppState) => void;
   onToast: (msg: string) => void;
   onRequireAuth: (mode: AuthModalMode, msg?: string) => void;
-  onLogout: () => void;
+  loggingOut?: boolean;
+  onLogout: (allDevices?: boolean) => void;
   onReset: () => void;
 }
 
@@ -53,6 +54,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
   onAuthenticated,
   onToast,
   onRequireAuth,
+  loggingOut = false,
   onLogout,
   onReset,
 }) => {
@@ -90,6 +92,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
         onAuthenticated={onAuthenticated}
         onToast={onToast}
         onRequireAuth={onRequireAuth}
+        loggingOut={loggingOut}
         onLogout={onLogout}
         onReset={onReset}
       />

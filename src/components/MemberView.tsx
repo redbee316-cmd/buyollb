@@ -79,7 +79,8 @@ interface MemberViewProps {
   onOpenCycleTracking?: () => void;
   onOpenSettings?: () => void;
   onShowReport: () => void;
-  onLogout: () => void;
+  loggingOut?: boolean;
+  onLogout: (allDevices?: boolean) => void;
   onReset: () => void;
   onAuthenticated: (state: AppState) => void;
   onToast: (msg: string) => void;
@@ -122,6 +123,7 @@ export const MemberView: React.FC<MemberViewProps> = ({
   onOpenCycleTracking,
   onOpenSettings,
   onShowReport,
+  loggingOut = false,
   onLogout,
   onReset,
   onAuthenticated,
@@ -1575,6 +1577,7 @@ export const MemberView: React.FC<MemberViewProps> = ({
         onAuthenticated={onAuthenticated}
         onToast={onToast}
         onRequireAuth={onRequireAuth}
+        loggingOut={loggingOut}
         onLogout={onLogout}
         onReset={onReset}
       />

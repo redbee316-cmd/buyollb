@@ -27,6 +27,7 @@ import {
   canonicalPassword,
   checkUsernameAvailability,
   creditMemberDays,
+  deleteAllUserSessions,
   deleteSessionRecord,
   enforceProductGroups,
   ensureDirs,
@@ -1062,12 +1063,51 @@ async function startServer() {
   });
 
   app.post('/api/auth/logout', (req: AuthedRequest, res) => {
-    const session = getOptionalSession(req);
-    if (session) {
-      deleteSessionRecord(session.jti);
+    const authHeader = req.headers.authorization || '';
+    const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const cookieToken = parseSessionCookie(req) || '';
+
+    // CSRF protection when relying solely on cookie auth
+    if (!bearerToken && cookieToken) {
+      const origin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+      const hasCustomHeader = req.headers['x-requested-with'] === 'Buyoll-Client';
+      if (!hasCustomHeader && (!origin || !isOriginAllowed(req, origin))) {
+        res.status(403).json({ error: 'Cross-site request blocked' });
+        return;
+      }
     }
+
+    const bearerSession = bearerToken ? verifyToken(bearerToken) : null;
+    const cookieSession =
+      cookieToken && cookieToken !== bearerToken ? verifyToken(cookieToken) : null;
+    const primarySession = bearerSession || cookieSession;
+    const allDevices = req.body?.allDevices === true || req.body?.everywhere === true;
+
+    let revokedAll = false;
+    const db = getDb();
+
+    if (primarySession) {
+      if (allDevices) {
+        deleteAllUserSessions(primarySession.userId);
+        revokedAll = true;
+      } else {
+        if (bearerSession) deleteSessionRecord(bearerSession.jti);
+        if (cookieSession) deleteSessionRecord(cookieSession.jti);
+      }
+
+      recordAuthAudit(db, {
+        event: revokedAll ? 'LOGOUT_ALL' : 'LOGOUT',
+        role: primarySession.role,
+        identifier: primarySession.name,
+        userId: primarySession.userId,
+        ip: getClientIp(req),
+      });
+      saveDb();
+    }
+
     clearSessionCookie(req, res);
-    res.json({ ok: true });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, revokedAll, state: buildPublicShopState(db) });
   });
 
   // ---------- REAL-TIME SSE STREAM ----------

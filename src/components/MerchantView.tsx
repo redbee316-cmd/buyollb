@@ -24,7 +24,8 @@ interface MerchantViewProps {
   onToast: (msg: string) => void;
   onAuthenticated: (state: AppState) => void;
   onRequireAuth: (mode: AuthModalMode, msg?: string) => void;
-  onLogout: () => void;
+  loggingOut?: boolean;
+  onLogout: (allDevices?: boolean) => void;
   onReset: () => void;
 }
 
@@ -48,6 +49,7 @@ export const MerchantView: React.FC<MerchantViewProps> = ({
   onToast,
   onAuthenticated,
   onRequireAuth,
+  loggingOut = false,
   onLogout,
   onReset,
 }) => {
@@ -171,6 +173,7 @@ export const MerchantView: React.FC<MerchantViewProps> = ({
         onAuthenticated={onAuthenticated}
         onToast={onToast}
         onRequireAuth={onRequireAuth}
+        loggingOut={loggingOut}
         onLogout={onLogout}
         onReset={onReset}
       />
