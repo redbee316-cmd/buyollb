@@ -20,6 +20,8 @@ interface LenderViewProps {
   onDisburseLoan: (id: number, disbursedDate: string, completionDate: string) => void;
   onCompleteLoan: (loanId: string) => void;
   onToggleWishlist: (pid: number) => void;
+  onAuthenticated: (state: AppState) => void;
+  onToast: (msg: string) => void;
   onRequireAuth: (mode: AuthModalMode, msg?: string) => void;
   onLogout: () => void;
   onReset: () => void;
@@ -35,6 +37,8 @@ export const LenderView: React.FC<LenderViewProps> = ({
   onDisburseLoan,
   onCompleteLoan,
   onToggleWishlist,
+  onAuthenticated,
+  onToast,
   onRequireAuth,
   onLogout,
   onReset,
@@ -70,6 +74,8 @@ export const LenderView: React.FC<LenderViewProps> = ({
         wishlistCount={wishlistCount}
         onOpenWallet={() => onGo('wallet')}
         onOpenWishlist={() => onGo('wishlist')}
+        onAuthenticated={onAuthenticated}
+        onToast={onToast}
         onRequireAuth={onRequireAuth}
         onLogout={onLogout}
         onReset={onReset}

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
   Bike,
@@ -273,6 +273,17 @@ interface FooterProps {
 export const Footer: React.FC<FooterProps> = ({ onGo, onRequireAuth, onToast }) => {
   const [activeTopic, setActiveTopic] = useState<FooterTopic | null>(null);
   const [brandExpanded, setBrandExpanded] = useState(true);
+
+  useEffect(() => {
+    const handleOpenLegal = (event: Event) => {
+      const detail = (event as CustomEvent<FooterTopicId>).detail;
+      if (detail && FOOTER_TOPICS[detail]) {
+        setActiveTopic(FOOTER_TOPICS[detail]);
+      }
+    };
+    window.addEventListener('buyoll:open-legal', handleOpenLegal);
+    return () => window.removeEventListener('buyoll:open-legal', handleOpenLegal);
+  }, []);
 
   const handleTopicClick = (id: FooterTopicId) => {
     setActiveTopic(FOOTER_TOPICS[id]);

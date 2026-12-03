@@ -12,11 +12,41 @@ export function getAuthToken(): string | null {
 
 const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '');
 
+export interface AuthConfig {
+  minUsernameLength: number;
+  maxUsernameLength: number;
+  minPasswordLength: number;
+  usernamePattern: string;
+  usernameRuleText: string;
+  enableDemoFill: boolean;
+}
+
 export class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  code?: string;
+  fields?: Record<string, string>;
+  retryAfterSeconds?: number;
+  isNetworkError?: boolean;
+  isTimeout?: boolean;
+
+  constructor(
+    message: string,
+    status: number,
+    extra?: {
+      code?: string;
+      fields?: Record<string, string>;
+      retryAfterSeconds?: number;
+      isNetworkError?: boolean;
+      isTimeout?: boolean;
+    }
+  ) {
     super(message);
     this.status = status;
+    this.code = extra?.code;
+    this.fields = extra?.fields;
+    this.retryAfterSeconds = extra?.retryAfterSeconds;
+    this.isNetworkError = extra?.isNetworkError;
+    this.isTimeout = extra?.isTimeout;
   }
 }
 
@@ -33,19 +63,95 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
   }
 
   const targetUrl = url.startsWith('http') ? url : `${API_BASE}${url}`;
-  const res = await fetch(targetUrl, {
-    ...options,
-    credentials: 'include',
-    headers,
-  });
+  const controller = new AbortController();
+  let timedOut = false;
+  let externalSignalCleanup: (() => void) | undefined;
+
+  if (options.signal) {
+    if (options.signal.aborted) {
+      controller.abort();
+    } else {
+      const onExternalAbort = () => controller.abort();
+      options.signal.addEventListener('abort', onExternalAbort, { once: true });
+      externalSignalCleanup = () => options.signal?.removeEventListener('abort', onExternalAbort);
+    }
+  }
+
+  const timeoutId = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, 12000);
+
+  let res: Response;
+  try {
+    res = await fetch(targetUrl, {
+      ...options,
+      signal: controller.signal,
+      credentials: 'include',
+      headers,
+    });
+  } catch (err) {
+    window.clearTimeout(timeoutId);
+    externalSignalCleanup?.();
+    if (timedOut) {
+      throw new ApiError('The server took too long to respond. Please try again.', 0, {
+        code: 'TIMEOUT',
+        isTimeout: true,
+        isNetworkError: true,
+      });
+    }
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
+    throw new ApiError(
+      'Unable to connect to Buyoll right now. Check your internet connection and try again.',
+      0,
+      {
+        code: 'NETWORK_ERROR',
+        isNetworkError: true,
+      }
+    );
+  } finally {
+    window.clearTimeout(timeoutId);
+    externalSignalCleanup?.();
+  }
+
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new ApiError(data.error || `Request failed (${res.status})`, res.status);
+    const rawErr = (data as { error?: unknown })?.error;
+    if (rawErr && typeof rawErr === 'object') {
+      const errObj = rawErr as {
+        code?: string;
+        message?: string;
+        fields?: Record<string, string>;
+        retryAfterSeconds?: number;
+      };
+      throw new ApiError(
+        errObj.message || `Request failed (${res.status})`,
+        res.status,
+        {
+          code: errObj.code,
+          fields: errObj.fields,
+          retryAfterSeconds: errObj.retryAfterSeconds,
+        }
+      );
+    }
+    throw new ApiError(
+      typeof rawErr === 'string' && rawErr ? rawErr : `Request failed (${res.status})`,
+      res.status
+    );
   }
   return data as T;
 }
 
 export const api = {
+  authConfig: () => apiFetch<AuthConfig>('/api/auth/config'),
+
+  checkUsername: (username: string, role: Exclude<Role, 'admin'>) =>
+    apiFetch<{ available: boolean; reason?: string }>(
+      `/api/auth/check-username?username=${encodeURIComponent(username)}&role=${encodeURIComponent(role)}`
+    ),
+
   adminStatus: () => apiFetch<{ configured: boolean }>('/api/auth/admin-status'),
 
   adminClaim: async (password: string) => {
@@ -79,10 +185,12 @@ export const api = {
     username: string,
     password: string,
     repeatPassword: string,
-    role: Exclude<Role, 'admin'>
+    role: Exclude<Role, 'admin'>,
+    idempotencyKey?: string
   ) => {
     const res = await apiFetch<{ token: string; state: AppState }>('/api/auth/register', {
       method: 'POST',
+      headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
       body: JSON.stringify({ username, password, repeatPassword, role }),
     });
     setAuthToken(res.token);

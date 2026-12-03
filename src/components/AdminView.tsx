@@ -19,6 +19,8 @@ interface AdminViewProps {
   onRemoveProduct: (pid: number) => void;
   onSaveSettings: (till: string, banner: string) => void;
   onToggleWishlist: (pid: number) => void;
+  onAuthenticated: (state: AppState) => void;
+  onToast: (msg: string) => void;
   onRequireAuth: (mode: AuthModalMode, msg?: string) => void;
   onLogout: () => void;
   onReset: () => void;
@@ -38,6 +40,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
   onRemoveProduct,
   onSaveSettings,
   onToggleWishlist,
+  onAuthenticated,
+  onToast,
   onRequireAuth,
   onLogout,
   onReset,
@@ -68,6 +72,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
         wishlistCount={wishlistCount}
         onOpenWishlist={() => onGo('wishlist')}
         onOpenAdminSettings={() => onGo('set')}
+        onAuthenticated={onAuthenticated}
+        onToast={onToast}
         onRequireAuth={onRequireAuth}
         onLogout={onLogout}
         onReset={onReset}

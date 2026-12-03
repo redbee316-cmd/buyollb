@@ -785,6 +785,8 @@ export default function App() {
             onShowReport={() => showToast(`Report: ${state.tx.length} transactions`)}
             onLogout={() => void handleLogout()}
             onReset={() => void handleReset()}
+            onAuthenticated={handleAuthenticated}
+            onToast={showToast}
             onRequireAuth={handleRequireAuth}
           />
         )}
@@ -812,6 +814,7 @@ export default function App() {
             onOpenProductAI={(pid) => setAiProductId(pid)}
             onOpenOnboarding={(pid) => setOnboardingProductId(pid)}
             onToast={showToast}
+            onAuthenticated={handleAuthenticated}
             onRequireAuth={handleRequireAuth}
             onLogout={() => void handleLogout()}
             onReset={() => void handleReset()}
@@ -833,6 +836,8 @@ export default function App() {
             }
             onCompleteLoan={(loanId) => void handleCompleteLoan(loanId)}
             onToggleWishlist={(pid) => void handleToggleWishlist(pid)}
+            onAuthenticated={handleAuthenticated}
+            onToast={showToast}
             onRequireAuth={handleRequireAuth}
             onLogout={() => void handleLogout()}
             onReset={() => void handleReset()}
@@ -892,6 +897,8 @@ export default function App() {
                 .catch((e) => showToast(e instanceof Error ? e.message : 'Failed'))
             }
             onToggleWishlist={(pid) => void handleToggleWishlist(pid)}
+            onAuthenticated={handleAuthenticated}
+            onToast={showToast}
             onRequireAuth={handleRequireAuth}
             onLogout={() => void handleLogout()}
             onReset={() => void handleReset()}
@@ -957,7 +964,7 @@ export default function App() {
 
       {authModalMode && (
         <div
-          className="mod"
+          className="mod auth-backdrop"
           onClick={(e) => {
             if (e.target === e.currentTarget) setAuthModalMode(null);
           }}

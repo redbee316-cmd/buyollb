@@ -14,6 +14,7 @@ import {
   inst,
 } from '../utils/format';
 import type { AuthModalMode } from './LoginView';
+import { BuyollProfileAuth } from './BuyollProfileAuth';
 import {
   MerchantInitial,
   PageTop,
@@ -74,6 +75,8 @@ interface MemberViewProps {
   onShowReport: () => void;
   onLogout: () => void;
   onReset: () => void;
+  onAuthenticated: (state: AppState) => void;
+  onToast: (msg: string) => void;
   onRequireAuth: (mode: AuthModalMode, msg?: string) => void;
 }
 
@@ -109,6 +112,8 @@ export const MemberView: React.FC<MemberViewProps> = ({
   onShowReport,
   onLogout,
   onReset,
+  onAuthenticated,
+  onToast,
   onRequireAuth,
 }) => {
   const { tab: t, view: v, sel } = state;
@@ -1320,26 +1325,35 @@ export const MemberView: React.FC<MemberViewProps> = ({
     );
   }
 
-  // Guest Wallet / Wishlist / Profile prompt when not signed in
-  if (!state.role && (t === 'wallet' || t === 'profile' || t === 'wishlist')) {
+  // Guest Profile view: embedded sliding Sign Up / Login layout + Settings
+  if (!state.role && t === 'profile') {
+    return (
+      <>
+        <PageTop title="Profile, Sign Up, Login & Settings" />
+        <div className="buyoll-profile-wrap">
+          <BuyollProfileAuth
+            initialRole="member"
+            onAuthenticated={onAuthenticated}
+            onToast={onToast}
+          />
+          <ProfileSettingsPanel role={null} />
+        </div>
+      </>
+    );
+  }
+
+  // Guest Wallet / Wishlist prompt when not signed in
+  if (!state.role && (t === 'wallet' || t === 'wishlist')) {
     return (
       <>
         <PageTop
-          title={
-            t === 'wallet'
-              ? 'Private Member Wallet'
-              : t === 'wishlist'
-                ? 'My Wishlist'
-                : 'Profile, Sign Up, Login & Settings'
-          }
+          title={t === 'wallet' ? 'Private Member Wallet' : 'My Wishlist'}
         />
         <div className="card">
           <h3>
             {t === 'wallet'
               ? 'Private Wallet (Login Required)'
-              : t === 'wishlist'
-                ? 'Personal Wishlist (Login Required)'
-                : 'Sign Up / Register & Login'}
+              : 'Personal Wishlist (Login Required)'}
           </h3>
           <p className="mu" style={{ margin: '6px 0 12px' }}>
             Browsing the Shop is open to everyone. Register or log in to save products to your
@@ -1377,7 +1391,6 @@ export const MemberView: React.FC<MemberViewProps> = ({
             </button>
           </div>
         </div>
-        {t === 'profile' && <ProfileSettingsPanel role={null} />}
       </>
     );
   }
@@ -1453,6 +1466,8 @@ export const MemberView: React.FC<MemberViewProps> = ({
         wishlistCount={wishlistIds.length}
         onOpenWallet={() => onGo('wallet')}
         onOpenWishlist={() => onGo('wishlist')}
+        onAuthenticated={onAuthenticated}
+        onToast={onToast}
         onRequireAuth={onRequireAuth}
         onLogout={onLogout}
         onReset={onReset}

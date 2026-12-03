@@ -73,6 +73,17 @@ export interface StoredSession {
   exp: number;
 }
 
+export interface AuthAuditEntry {
+  id: string;
+  event: 'SIGNUP' | 'LOGIN_SUCCESS' | 'LOGIN_FAILURE' | 'LOGIN_LOCKOUT' | 'PASSWORD_RESET';
+  role: Role;
+  identifier: string;
+  userId?: string;
+  ip?: string;
+  detail?: string;
+  timestamp: string;
+}
+
 export interface ServerDatabase {
   v: number;
   adminCredential: { salt: string; hash: string; canonicalHash?: string } | null;
@@ -97,6 +108,7 @@ export interface ServerDatabase {
   fee: number;
   revenueLedger: RevenueEntry[];
   auditLog: AuditLogEntry[];
+  authAuditLog?: AuthAuditEntry[];
   idempotencyKeys: Record<
     string,
     {
@@ -295,6 +307,7 @@ function createInitialDb(preserveAdmin?: { salt: string; hash: string; canonical
     fee: base.fee,
     revenueLedger: [],
     auditLog: [],
+    authAuditLog: [],
     idempotencyKeys: {},
     usersCount: base.users,
     hidden: [],
@@ -457,6 +470,21 @@ export function recordAdminRevenue(
   });
 }
 
+export function recordAuthAudit(
+  db: ServerDatabase,
+  entry: Omit<AuthAuditEntry, 'id' | 'timestamp'>
+) {
+  db.authAuditLog = db.authAuditLog || [];
+  db.authAuditLog.unshift({
+    id: `auth-${crypto.randomUUID()}`,
+    ...entry,
+    timestamp: new Date().toISOString(),
+  });
+  if (db.authAuditLog.length > 500) {
+    db.authAuditLog = db.authAuditLog.slice(0, 500);
+  }
+}
+
 export function getPrivateNotificationsForSession(
   db: ServerDatabase,
   session: { userId: string; role: Role }
@@ -513,25 +541,96 @@ export function getScopedAiHistory(
   return all.filter((item) => item.userId === session.userId);
 }
 
+export const AUTH_USERNAME_REGEX = /^[a-zA-Z0-9._-]+$/;
+export const AUTH_MIN_USERNAME = 3;
+export const AUTH_MAX_USERNAME = 40;
+export const AUTH_MIN_PASSWORD = 4;
+
+export function checkUsernameAvailability(username: string): {
+  available: boolean;
+  reason?: string;
+} {
+  const trimmedUser = username.trim();
+  const lowerUser = trimmedUser.toLowerCase();
+  const canonUser = canonicalUsername(trimmedUser);
+
+  if (trimmedUser.length < AUTH_MIN_USERNAME || trimmedUser.length > AUTH_MAX_USERNAME) {
+    return {
+      available: false,
+      reason: `Username must be between ${AUTH_MIN_USERNAME} and ${AUTH_MAX_USERNAME} characters.`,
+    };
+  }
+  if (!AUTH_USERNAME_REGEX.test(trimmedUser) || canonUser.length < AUTH_MIN_USERNAME || !/[a-zA-Z0-9]/.test(trimmedUser)) {
+    return {
+      available: false,
+      reason: 'Use letters, numbers, and . _ - only (at least 3 letters/numbers).',
+    };
+  }
+  if (['admin', 'administrator', 'root'].includes(canonUser)) {
+    return {
+      available: false,
+      reason: 'This username is reserved. Please choose another.',
+    };
+  }
+  const allUsers = getAllUsersAcrossDatabases();
+  for (const u of allUsers) {
+    if (
+      u.username.toLowerCase() === lowerUser ||
+      canonicalUsername(u.username) === canonUser ||
+      u.name.toLowerCase() === lowerUser ||
+      canonicalUsername(u.name) === canonUser
+    ) {
+      return {
+        available: false,
+        reason: 'This username is already taken or too similar to an existing account.',
+      };
+    }
+  }
+  return { available: true };
+}
+
 /**
  * Enforces global uniqueness across Members, Merchants, Lenders, and Admin:
  * - No two users may have the same or visually similar username.
  * - No two users may have the same or visually similar password.
  */
-export function validateUniqueCredentials(username: string, password: string): string | null {
+export function validateUniqueCredentials(username: string, password: string): {
+  field: 'username' | 'password';
+  code: string;
+  message: string;
+} | null {
   const trimmedUser = username.trim();
   const lowerUser = trimmedUser.toLowerCase();
   const canonUser = canonicalUsername(trimmedUser);
   const canonPass = canonicalPassword(password);
 
-  if (trimmedUser.length < 3 || canonUser.length < 3 || !/[a-zA-Z0-9]/.test(trimmedUser)) {
-    return 'Username must be at least 3 characters (letters/numbers).';
+  if (trimmedUser.length < AUTH_MIN_USERNAME || trimmedUser.length > AUTH_MAX_USERNAME) {
+    return {
+      field: 'username',
+      code: 'USERNAME_INVALID',
+      message: `Username must be between ${AUTH_MIN_USERNAME} and ${AUTH_MAX_USERNAME} characters.`,
+    };
+  }
+  if (!AUTH_USERNAME_REGEX.test(trimmedUser) || canonUser.length < AUTH_MIN_USERNAME || !/[a-zA-Z0-9]/.test(trimmedUser)) {
+    return {
+      field: 'username',
+      code: 'USERNAME_INVALID',
+      message: 'Letters, numbers, and . _ - only (at least 3 letters/numbers).',
+    };
   }
   if (canonPass.length < 3) {
-    return 'Password must contain at least 3 letters or numbers.';
+    return {
+      field: 'password',
+      code: 'PASSWORD_INVALID',
+      message: 'Password must contain at least 3 letters or numbers.',
+    };
   }
   if (canonUser === canonPass || lowerUser === password.trim().toLowerCase()) {
-    return 'Username and password cannot be the same. Please use a different password.';
+    return {
+      field: 'password',
+      code: 'PASSWORD_SAME_AS_USERNAME',
+      message: 'Username and password cannot be the same. Please choose a different password.',
+    };
   }
 
   const allUsers = getAllUsersAcrossDatabases();
@@ -543,12 +642,20 @@ export function validateUniqueCredentials(username: string, password: string): s
       u.name.toLowerCase() === lowerUser ||
       canonicalUsername(u.name) === canonUser
     ) {
-      return 'This username is already taken or looks too similar to an existing user. Please choose a different username.';
+      return {
+        field: 'username',
+        code: 'USERNAME_TAKEN',
+        message: 'This username is already taken or looks too similar to an existing user. Please choose another.',
+      };
     }
   }
 
   if (['admin', 'administrator', 'root'].includes(canonUser)) {
-    return 'This username is reserved. Please choose a different username.';
+    return {
+      field: 'username',
+      code: 'USERNAME_RESERVED',
+      message: 'This username is reserved. Please choose a different username.',
+    };
   }
 
   for (const u of allUsers) {
@@ -556,7 +663,11 @@ export function validateUniqueCredentials(username: string, password: string): s
       verifyPassword(password, u.salt, u.passwordHash) ||
       verifyPassword(canonPass, u.salt, u.canonicalPasswordHash)
     ) {
-      return 'This password is already used or looks too similar to another user\'s password. Please choose a different password.';
+      return {
+        field: 'password',
+        code: 'PASSWORD_IN_USE',
+        message: 'This password is already used or looks too similar to another user\'s password. Please choose a different password.',
+      };
     }
   }
 
@@ -567,7 +678,11 @@ export function validateUniqueCredentials(username: string, password: string): s
       (db.adminCredential.canonicalHash &&
         verifyPassword(canonPass, db.adminCredential.salt, db.adminCredential.canonicalHash))
     ) {
-      return 'This password is already in use on the platform. Please choose a different password.';
+      return {
+        field: 'password',
+        code: 'PASSWORD_IN_USE',
+        message: 'This password is already in use on the platform. Please choose a different password.',
+      };
     }
   }
 
@@ -641,6 +756,7 @@ export function getDb(): ServerDatabase {
           products: normalizedProducts,
           sessions: raw.sessions || {},
           auditLog: raw.auditLog || [],
+          authAuditLog: raw.authAuditLog || [],
           idempotencyKeys: raw.idempotencyKeys || {},
           revokedTokens: (raw.revokedTokens || []).slice(-500),
         };

@@ -9,6 +9,9 @@ import type { AiInquiry, GroupMember, Product, Role } from './src/types/buyoll.t
 import { askProductAdvisor } from './server/gemini.ts';
 import { DisbursementError, executeDirectLoanDisbursement } from './server/disbursement.ts';
 import {
+  AUTH_MAX_USERNAME,
+  AUTH_MIN_PASSWORD,
+  AUTH_MIN_USERNAME,
   BM,
   K,
   ME,
@@ -22,6 +25,7 @@ import {
   buildGroupsList,
   canViewProductInsights,
   canonicalPassword,
+  checkUsernameAvailability,
   creditMemberDays,
   deleteSessionRecord,
   enforceProductGroups,
@@ -47,6 +51,7 @@ import {
   isPlanCurrentlyActive,
   pushPrivateNote,
   recordAdminRevenue,
+  recordAuthAudit,
   resetDemoDb,
   saveDb,
   saveRoleDb,
@@ -315,6 +320,95 @@ function verifyEnvAdminPasscode(submitted: string, envPasscode: string): boolean
   return crypto.timingSafeEqual(a, b);
 }
 
+type AuthFieldErrors = Partial<Record<'username' | 'password' | 'repeatPassword', string>>;
+
+function authError(
+  res: Response,
+  status: number,
+  code: string,
+  message: string,
+  fields?: AuthFieldErrors,
+  retryAfterSeconds?: number
+) {
+  if (retryAfterSeconds && retryAfterSeconds > 0) {
+    res.setHeader('Retry-After', String(retryAfterSeconds));
+  }
+  res.status(status).json({
+    error: {
+      code,
+      message,
+      ...(fields && Object.keys(fields).length > 0 ? { fields } : {}),
+      ...(retryAfterSeconds && retryAfterSeconds > 0 ? { retryAfterSeconds } : {}),
+    },
+  });
+}
+
+function getClientIp(req: Request): string {
+  const xf = req.headers['x-forwarded-for'];
+  const first = Array.isArray(xf) ? xf[0] : typeof xf === 'string' ? xf.split(',')[0] : '';
+  return (first || req.ip || 'unknown').trim();
+}
+
+const slidingWindowBuckets = new Map<string, number[]>();
+
+function checkRateLimit(bucketKey: string, maxHits: number, windowMs: number): number {
+  const now = Date.now();
+  const cutoff = now - windowMs;
+  const hits = (slidingWindowBuckets.get(bucketKey) || []).filter((ts) => ts > cutoff);
+  if (hits.length >= maxHits) {
+    const oldest = hits[0];
+    slidingWindowBuckets.set(bucketKey, hits);
+    return Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
+  }
+  hits.push(now);
+  slidingWindowBuckets.set(bucketKey, hits);
+  if (slidingWindowBuckets.size > 5000) {
+    for (const [key, list] of slidingWindowBuckets.entries()) {
+      if (list.every((ts) => ts <= cutoff)) slidingWindowBuckets.delete(key);
+    }
+  }
+  return 0;
+}
+
+const MAX_LOGIN_FAILURES = 5;
+const LOGIN_LOCKOUT_MS = 5 * 60 * 1000;
+const loginFailures = new Map<string, { count: number; lockedUntil: number; lastSeen: number }>();
+
+function getLockoutRemainingSec(lockKey: string): number {
+  const rec = loginFailures.get(lockKey);
+  if (!rec) return 0;
+  const now = Date.now();
+  if (rec.lockedUntil > now) {
+    return Math.max(1, Math.ceil((rec.lockedUntil - now) / 1000));
+  }
+  if (rec.lockedUntil && rec.lockedUntil <= now) {
+    loginFailures.delete(lockKey);
+  }
+  return 0;
+}
+
+function recordFailedLoginAttempt(lockKey: string): { lockedNow: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  const existing = loginFailures.get(lockKey);
+  const count = existing && now - existing.lastSeen < LOGIN_LOCKOUT_MS ? existing.count + 1 : 1;
+  if (count >= MAX_LOGIN_FAILURES) {
+    loginFailures.set(lockKey, { count, lockedUntil: now + LOGIN_LOCKOUT_MS, lastSeen: now });
+    return { lockedNow: true, retryAfterSec: Math.ceil(LOGIN_LOCKOUT_MS / 1000) };
+  }
+  loginFailures.set(lockKey, { count, lockedUntil: 0, lastSeen: now });
+  return { lockedNow: false, retryAfterSec: 0 };
+}
+
+function clearFailedLoginAttempts(lockKey: string) {
+  loginFailures.delete(lockKey);
+}
+
+const signupIdempotencyCache = new Map<
+  string,
+  { createdAt: number; userId: string; role: Exclude<Role, 'admin'> }
+>();
+
+
 async function startServer() {
   ensureDirs();
   getDb();
@@ -359,6 +453,37 @@ async function startServer() {
 
   // ---------- AUTH ROUTES ----------
 
+  app.get('/api/auth/config', (_req, res) => {
+    res.setHeader('Cache-Control', 'public, max-age=60');
+    res.json({
+      minUsernameLength: AUTH_MIN_USERNAME,
+      maxUsernameLength: AUTH_MAX_USERNAME,
+      minPasswordLength: AUTH_MIN_PASSWORD,
+      usernamePattern: '^[a-zA-Z0-9._-]+$',
+      usernameRuleText: 'Letters, numbers, and . _ - only (at least 3 characters)',
+      enableDemoFill: process.env.ENABLE_DEMO_FILL !== 'false',
+    });
+  });
+
+  app.get('/api/auth/check-username', (req, res) => {
+    const ip = getClientIp(req);
+    const retryAfter = checkRateLimit(`check-user:${ip}`, 45, 60 * 1000);
+    if (retryAfter > 0) {
+      authError(
+        res,
+        429,
+        'RATE_LIMITED',
+        'Too many username checks. Please wait a moment and try again.',
+        undefined,
+        retryAfter
+      );
+      return;
+    }
+    const rawUsername = typeof req.query?.username === 'string' ? req.query.username : '';
+    const result = checkUsernameAvailability(rawUsername);
+    res.json(result);
+  });
+
   app.get('/api/auth/admin-status', (_req, res) => {
     const db = getDb();
     const hasEnv = Boolean(process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0);
@@ -368,15 +493,23 @@ async function startServer() {
   });
 
   app.post('/api/auth/admin-claim', (req, res) => {
+    const ip = getClientIp(req);
+    const retryAfter = checkRateLimit(`auth-post:${ip}`, 20, 60 * 1000);
+    if (retryAfter > 0) {
+      authError(res, 429, 'RATE_LIMITED', 'Too many requests. Please wait a moment.', undefined, retryAfter);
+      return;
+    }
     const db = getDb();
     const hasEnv = Boolean(process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0);
     if (hasEnv || db.adminCredential) {
-      res.status(403).json({ error: 'Admin password is already configured' });
+      authError(res, 403, 'ADMIN_CONFIGURED', 'Admin password is already configured.');
       return;
     }
     const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
-    if (password.length < 4) {
-      res.status(400).json({ error: 'Choose an admin password (at least 4 characters)' });
+    if (password.length < AUTH_MIN_PASSWORD) {
+      authError(res, 400, 'VALIDATION_ERROR', `Choose an admin password (at least ${AUTH_MIN_PASSWORD} characters).`, {
+        password: `Enter at least ${AUTH_MIN_PASSWORD} characters.`,
+      });
       return;
     }
     const canonPass = canonicalPassword(password);
@@ -385,14 +518,26 @@ async function startServer() {
         verifyPassword(password, u.salt, u.passwordHash) ||
         verifyPassword(canonPass, u.salt, u.canonicalPasswordHash)
       ) {
-        res.status(409).json({
-          error: 'This password matches or looks too similar to an existing user password. Choose a unique password.',
-        });
+        authError(
+          res,
+          409,
+          'PASSWORD_IN_USE',
+          'This password matches an existing user password. Choose a unique admin password.',
+          { password: 'Choose a unique admin password.' }
+        );
         return;
       }
     }
     const hashed = hashPassword(password);
     db.adminCredential = { salt: hashed.salt, hash: hashed.hash, canonicalHash: hashed.canonicalHash };
+    recordAuthAudit(db, {
+      event: 'SIGNUP',
+      role: 'admin',
+      identifier: 'admin',
+      userId: 'usr-admin',
+      ip,
+      detail: 'Initial admin credential claimed',
+    });
     saveDb();
 
     const sessionInfo = { userId: 'usr-admin', role: 'admin' as Role, name: 'Admin' };
@@ -402,24 +547,96 @@ async function startServer() {
   });
 
   app.post('/api/auth/admin-login', (req, res) => {
+    const ip = getClientIp(req);
+    const retryAfter = checkRateLimit(`auth-post:${ip}`, 25, 60 * 1000);
+    if (retryAfter > 0) {
+      authError(res, 429, 'RATE_LIMITED', 'Too many sign-in attempts. Please wait a moment.', undefined, retryAfter);
+      return;
+    }
+    const lockKey = `admin:${ip}`;
+    const lockRemaining = getLockoutRemainingSec(lockKey);
+    if (lockRemaining > 0) {
+      authError(
+        res,
+        429,
+        'ACCOUNT_LOCKED',
+        `Too many failed admin attempts. Try again in ${Math.ceil(lockRemaining / 60)} minute(s).`,
+        undefined,
+        lockRemaining
+      );
+      return;
+    }
+
     const db = getDb();
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     const envPass = process.env.ADMIN_PASSCODE?.trim();
 
     if (envPass) {
       if (!verifyEnvAdminPasscode(password, envPass)) {
-        res.status(401).json({ error: 'Invalid admin password' });
+        const fail = recordFailedLoginAttempt(lockKey);
+        recordAuthAudit(db, {
+          event: fail.lockedNow ? 'LOGIN_LOCKOUT' : 'LOGIN_FAILURE',
+          role: 'admin',
+          identifier: 'admin',
+          ip,
+        });
+        saveDb();
+        if (fail.lockedNow) {
+          authError(
+            res,
+            429,
+            'ACCOUNT_LOCKED',
+            'Too many failed attempts. Please wait 5 minutes before trying again.',
+            undefined,
+            fail.retryAfterSec
+          );
+          return;
+        }
+        authError(res, 401, 'INVALID_CREDENTIALS', 'Invalid admin password.', {
+          password: 'Invalid admin password.',
+        });
         return;
       }
     } else if (db.adminCredential) {
       if (!verifyPassword(password, db.adminCredential.salt, db.adminCredential.hash)) {
-        res.status(401).json({ error: 'Invalid admin password' });
+        const fail = recordFailedLoginAttempt(lockKey);
+        recordAuthAudit(db, {
+          event: fail.lockedNow ? 'LOGIN_LOCKOUT' : 'LOGIN_FAILURE',
+          role: 'admin',
+          identifier: 'admin',
+          ip,
+        });
+        saveDb();
+        if (fail.lockedNow) {
+          authError(
+            res,
+            429,
+            'ACCOUNT_LOCKED',
+            'Too many failed attempts. Please wait 5 minutes before trying again.',
+            undefined,
+            fail.retryAfterSec
+          );
+          return;
+        }
+        authError(res, 401, 'INVALID_CREDENTIALS', 'Invalid admin password.', {
+          password: 'Invalid admin password.',
+        });
         return;
       }
     } else {
-      res.status(400).json({ error: 'Admin password not yet set' });
+      authError(res, 400, 'ADMIN_NOT_SET', 'Admin password has not been set yet.');
       return;
     }
+
+    clearFailedLoginAttempts(lockKey);
+    recordAuthAudit(db, {
+      event: 'LOGIN_SUCCESS',
+      role: 'admin',
+      identifier: 'admin',
+      userId: 'usr-admin',
+      ip,
+    });
+    saveDb();
 
     const sessionInfo = { userId: 'usr-admin', role: 'admin' as Role, name: 'Admin' };
     const token = signToken(sessionInfo);
@@ -428,6 +645,20 @@ async function startServer() {
   });
 
   app.post('/api/auth/login', (req, res) => {
+    const ip = getClientIp(req);
+    const retryAfter = checkRateLimit(`auth-post:${ip}`, 30, 60 * 1000);
+    if (retryAfter > 0) {
+      authError(
+        res,
+        429,
+        'RATE_LIMITED',
+        'Too many sign-in attempts from this device. Please wait a moment.',
+        undefined,
+        retryAfter
+      );
+      return;
+    }
+
     const rawUsername =
       typeof req.body?.username === 'string'
         ? req.body.username
@@ -438,24 +669,82 @@ async function startServer() {
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     const role = req.body?.role as Exclude<Role, 'admin'>;
 
-    if (!identifier || !password || !['member', 'merchant', 'lender'].includes(role)) {
-      res.status(400).json({ error: 'Username, password, and valid role are required' });
+    if (!['member', 'merchant', 'lender'].includes(role)) {
+      authError(res, 400, 'INVALID_ROLE', 'Choose Member, Merchant, or Lender to sign in.');
+      return;
+    }
+
+    const fieldErrors: AuthFieldErrors = {};
+    if (!identifier) fieldErrors.username = 'Enter your username.';
+    if (!password) fieldErrors.password = 'Enter your password.';
+    if (Object.keys(fieldErrors).length > 0) {
+      authError(res, 400, 'VALIDATION_ERROR', 'Please enter your username and password.', fieldErrors);
+      return;
+    }
+
+    const idLower = identifier.toLowerCase();
+    const lockKey = `${ip}:${role}:${idLower}`;
+    const lockRemaining = getLockoutRemainingSec(lockKey);
+    if (lockRemaining > 0) {
+      authError(
+        res,
+        429,
+        'ACCOUNT_LOCKED',
+        `Too many failed sign-in attempts. Please wait ${Math.ceil(lockRemaining / 60)} minute(s) or reset your password.`,
+        undefined,
+        lockRemaining
+      );
       return;
     }
 
     const db = getDb();
     const roleDb = getRoleDb(role);
-    const idLower = identifier.toLowerCase();
     const user = roleDb.users.find(
       (u) =>
         u.username.toLowerCase() === idLower ||
         u.name.toLowerCase() === idLower ||
         (u.phone && u.phone === identifier)
     );
+
     if (!user || !verifyPassword(password, user.salt, user.passwordHash)) {
-      res.status(401).json({ error: `Invalid ${role} username or password` });
+      const fail = recordFailedLoginAttempt(lockKey);
+      recordAuthAudit(db, {
+        event: fail.lockedNow ? 'LOGIN_LOCKOUT' : 'LOGIN_FAILURE',
+        role,
+        identifier: idLower,
+        userId: user?.id,
+        ip,
+      });
+      saveDb();
+      if (fail.lockedNow) {
+        authError(
+          res,
+          429,
+          'ACCOUNT_LOCKED',
+          'Too many failed sign-in attempts. Please wait 5 minutes or reset your password.',
+          undefined,
+          fail.retryAfterSec
+        );
+        return;
+      }
+      authError(
+        res,
+        401,
+        'INVALID_CREDENTIALS',
+        'Invalid username or password for this account type.'
+      );
       return;
     }
+
+    clearFailedLoginAttempts(lockKey);
+    recordAuthAudit(db, {
+      event: 'LOGIN_SUCCESS',
+      role: user.role,
+      identifier: user.username,
+      userId: user.id,
+      ip,
+    });
+    saveDb();
 
     const sessionInfo = {
       userId: user.id,
@@ -470,6 +759,20 @@ async function startServer() {
   });
 
   app.post('/api/auth/register', (req, res) => {
+    const ip = getClientIp(req);
+    const retryAfter = checkRateLimit(`auth-register:${ip}`, 15, 60 * 1000);
+    if (retryAfter > 0) {
+      authError(
+        res,
+        429,
+        'RATE_LIMITED',
+        'Too many sign-up attempts. Please wait a moment and try again.',
+        undefined,
+        retryAfter
+      );
+      return;
+    }
+
     const rawUsername =
       typeof req.body?.username === 'string'
         ? req.body.username
@@ -482,23 +785,72 @@ async function startServer() {
       typeof req.body?.repeatPassword === 'string' ? req.body.repeatPassword : password;
     const role = req.body?.role as Exclude<Role, 'admin'>;
 
-    if (!username || !password || !['member', 'merchant', 'lender'].includes(role)) {
-      res.status(400).json({ error: 'Username, password, and valid role are required' });
+    if (!['member', 'merchant', 'lender'].includes(role)) {
+      authError(res, 400, 'INVALID_ROLE', 'Choose Member, Merchant, or Lender to create an account.');
       return;
     }
-    if (password.length < 4) {
-      res.status(400).json({ error: 'Password must be at least 4 characters long' });
-      return;
+
+    // Server-side idempotency replay protection for accidental double-clicks
+    const rawIdemKey =
+      typeof req.headers['idempotency-key'] === 'string'
+        ? req.headers['idempotency-key'].trim()
+        : '';
+    if (rawIdemKey) {
+      const now = Date.now();
+      for (const [k, v] of signupIdempotencyCache.entries()) {
+        if (now - v.createdAt > 10 * 60 * 1000) signupIdempotencyCache.delete(k);
+      }
+      const cached = signupIdempotencyCache.get(`${role}:${rawIdemKey}`);
+      if (cached) {
+        const existingUser = getRoleDb(cached.role).users.find((u) => u.id === cached.userId);
+        if (existingUser && existingUser.username.toLowerCase() === username.toLowerCase()) {
+          const db = getDb();
+          const sessionInfo = {
+            userId: existingUser.id,
+            role: existingUser.role,
+            name: existingUser.name,
+            merchantName: existingUser.merchantName,
+            lenderId: existingUser.lenderId,
+          };
+          const token = signToken(sessionInfo);
+          setSessionCookie(req, res, token);
+          res.json({ token, state: buildClientState(db, sessionInfo) });
+          return;
+        }
+      }
     }
-    if (password !== repeatPassword) {
-      res.status(400).json({ error: 'Passwords do not match. Please repeat the exact same password.' });
+
+    const fieldErrors: AuthFieldErrors = {};
+    if (!username) {
+      fieldErrors.username = 'Choose a username.';
+    }
+    if (!password) {
+      fieldErrors.password = `Create a password (at least ${AUTH_MIN_PASSWORD} characters).`;
+    } else if (password.length < AUTH_MIN_PASSWORD) {
+      fieldErrors.password = `Password must be at least ${AUTH_MIN_PASSWORD} characters long.`;
+    }
+    if (!repeatPassword) {
+      fieldErrors.repeatPassword = 'Repeat your password to confirm.';
+    } else if (password && password !== repeatPassword) {
+      fieldErrors.repeatPassword = 'Passwords do not match.';
+    }
+    if (Object.keys(fieldErrors).length > 0) {
+      authError(res, 400, 'VALIDATION_ERROR', 'Please check the highlighted fields.', fieldErrors);
       return;
     }
 
     const db = getDb();
-    const uniqueError = validateUniqueCredentials(username, password);
-    if (uniqueError) {
-      res.status(409).json({ error: uniqueError });
+    const uniqueIssue = validateUniqueCredentials(username, password);
+    if (uniqueIssue) {
+      const status =
+        uniqueIssue.code === 'USERNAME_INVALID' ||
+        uniqueIssue.code === 'PASSWORD_INVALID' ||
+        uniqueIssue.code === 'PASSWORD_SAME_AS_USERNAME'
+          ? 400
+          : 409;
+      authError(res, status, uniqueIssue.code, uniqueIssue.message, {
+        [uniqueIssue.field]: uniqueIssue.message,
+      });
       return;
     }
 
@@ -533,10 +885,25 @@ async function startServer() {
     roleDb.users.push(newUser);
     saveRoleDb(role);
 
+    if (rawIdemKey) {
+      signupIdempotencyCache.set(`${role}:${rawIdemKey}`, {
+        createdAt: Date.now(),
+        userId: newUser.id,
+        role,
+      });
+    }
+
     pushPrivateNote(db, {
       r: role,
       userId: newUser.id,
       t: `Welcome ${newUser.name}! Your private ${role} account and notifications are active.`,
+    });
+    recordAuthAudit(db, {
+      event: 'SIGNUP',
+      role,
+      identifier: newUser.username,
+      userId: newUser.id,
+      ip,
     });
     saveDb();
 
@@ -553,12 +920,21 @@ async function startServer() {
   });
 
   app.post('/api/auth/forgot-password/verify', (req, res) => {
+    const ip = getClientIp(req);
+    const retryAfter = checkRateLimit(`auth-forgot:${ip}`, 15, 60 * 1000);
+    if (retryAfter > 0) {
+      authError(res, 429, 'RATE_LIMITED', 'Too many requests. Please wait a moment.', undefined, retryAfter);
+      return;
+    }
+
     const rawUsername = typeof req.body?.username === 'string' ? req.body.username : '';
     const identifier = rawUsername.trim();
     const role = req.body?.role as Exclude<Role, 'admin'>;
 
     if (!identifier || !['member', 'merchant', 'lender'].includes(role)) {
-      res.status(400).json({ error: 'Enter your username to reset your password' });
+      authError(res, 400, 'VALIDATION_ERROR', 'Enter your username to reset your password.', {
+        username: 'Enter your username.',
+      });
       return;
     }
 
@@ -568,7 +944,13 @@ async function startServer() {
       (u) => u.username.toLowerCase() === idLower || u.name.toLowerCase() === idLower
     );
     if (!user) {
-      res.status(404).json({ error: `No ${role} account found with username "${identifier}"` });
+      authError(
+        res,
+        404,
+        'USER_NOT_FOUND',
+        `No ${role} account found with username "${identifier}".`,
+        { username: `No ${role} account found for "${identifier}".` }
+      );
       return;
     }
 
@@ -577,26 +959,37 @@ async function startServer() {
   });
 
   app.post('/api/auth/forgot-password/reset', (req, res) => {
+    const ip = getClientIp(req);
+    const retryAfter = checkRateLimit(`auth-reset:${ip}`, 15, 60 * 1000);
+    if (retryAfter > 0) {
+      authError(res, 429, 'RATE_LIMITED', 'Too many requests. Please wait a moment.', undefined, retryAfter);
+      return;
+    }
+
     const resetToken = typeof req.body?.resetToken === 'string' ? req.body.resetToken.trim() : '';
     const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
     const repeatPassword =
       typeof req.body?.repeatPassword === 'string' ? req.body.repeatPassword : '';
 
     if (!resetToken) {
-      res.status(400).json({ error: 'Password reset session is missing or expired. Please try again.' });
+      authError(res, 400, 'RESET_TOKEN_MISSING', 'Password reset session is missing or expired. Please try again.');
       return;
     }
     const payload = verifyResetToken(resetToken);
     if (!payload) {
-      res.status(401).json({ error: 'Password reset session expired or already used. Please start again.' });
+      authError(res, 401, 'RESET_TOKEN_EXPIRED', 'Password reset session expired or already used. Please start again.');
       return;
     }
-    if (newPassword.length < 4) {
-      res.status(400).json({ error: 'New password must be at least 4 characters long' });
+    if (newPassword.length < AUTH_MIN_PASSWORD) {
+      authError(res, 400, 'VALIDATION_ERROR', `New password must be at least ${AUTH_MIN_PASSWORD} characters long.`, {
+        password: `Enter at least ${AUTH_MIN_PASSWORD} characters.`,
+      });
       return;
     }
     if (newPassword !== repeatPassword) {
-      res.status(400).json({ error: 'Passwords do not match. Please repeat the exact same new password.' });
+      authError(res, 400, 'PASSWORD_MISMATCH', 'Passwords do not match. Please repeat the exact same new password.', {
+        repeatPassword: 'Passwords do not match.',
+      });
       return;
     }
 
@@ -604,13 +997,15 @@ async function startServer() {
     const roleDb = getRoleDb(payload.role);
     const user = roleDb.users.find((u) => u.id === payload.userId);
     if (!user) {
-      res.status(404).json({ error: 'Account not found' });
+      authError(res, 404, 'USER_NOT_FOUND', 'Account not found.');
       return;
     }
 
     const validationError = validatePasswordReset(user, newPassword);
     if (validationError) {
-      res.status(409).json({ error: validationError });
+      authError(res, 409, 'PASSWORD_INVALID', validationError, {
+        password: validationError,
+      });
       return;
     }
 
@@ -624,6 +1019,13 @@ async function startServer() {
     if (db.revokedTokens.length > 500) {
       db.revokedTokens = db.revokedTokens.slice(-500);
     }
+    recordAuthAudit(db, {
+      event: 'PASSWORD_RESET',
+      role: user.role,
+      identifier: user.username,
+      userId: user.id,
+      ip,
+    });
     saveDb();
 
     res.json({ ok: true, username: user.username, role: user.role });

@@ -17,6 +17,7 @@ interface MerchantViewProps {
   onOpenProductAI: (pid: number) => void;
   onOpenOnboarding: (pid: number) => void;
   onToast: (msg: string) => void;
+  onAuthenticated: (state: AppState) => void;
   onRequireAuth: (mode: AuthModalMode, msg?: string) => void;
   onLogout: () => void;
   onReset: () => void;
@@ -35,6 +36,7 @@ export const MerchantView: React.FC<MerchantViewProps> = ({
   onOpenProductAI,
   onOpenOnboarding,
   onToast,
+  onAuthenticated,
   onRequireAuth,
   onLogout,
   onReset,
@@ -151,6 +153,8 @@ export const MerchantView: React.FC<MerchantViewProps> = ({
         wishlistCount={wishlistCount}
         onOpenWallet={() => onGo('wallet')}
         onOpenWishlist={() => onGo('wishlist')}
+        onAuthenticated={onAuthenticated}
+        onToast={onToast}
         onRequireAuth={onRequireAuth}
         onLogout={onLogout}
         onReset={onReset}

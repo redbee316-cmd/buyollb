@@ -3,6 +3,7 @@ import { Heart } from 'lucide-react';
 import type { AppState, Product, Role, Tab } from '../types/buyoll';
 import { K, dc } from '../utils/format';
 import type { AuthModalMode } from './LoginView';
+import { BuyollProfileAuth } from './BuyollProfileAuth';
 import { PWAInstallButton } from './PWAInstallButton';
 
 export const NAV_ITEMS: Record<Role, Array<[Tab, string, string]>> = {
@@ -330,32 +331,32 @@ export const ProfileSettingsPanel: React.FC<{
   const [groupReminders, setGroupReminders] = useState(true);
 
   return (
-    <div className="card">
-      <h3>⚙️ Settings</h3>
-      <p className="mu" style={{ margin: '4px 0 10px' }}>
+    <div className="bpa-settings-card">
+      <h3 style={{ fontSize: '17px', marginBottom: '4px' }}>⚙️ Settings</h3>
+      <p className="mu" style={{ margin: '0 0 8px' }}>
         Manage your private notifications, account preferences, and privacy settings.
       </p>
-      <div className="tx">
+      <div className="tx" style={{ padding: '12px 0' }}>
         <div style={{ flex: 1 }}>
-          <b>Private Notifications</b>
+          <b style={{ fontSize: '15px' }}>Private Notifications</b>
           <div className="mu">Only your account receives and reads your alerts</div>
         </div>
         <button
           type="button"
-          className={`btn sm ${privateAlerts ? '' : 'o'}`}
+          className={`bpa-settings-toggle ${privateAlerts ? '' : 'off'}`}
           onClick={() => setPrivateAlerts((prev) => !prev)}
         >
           {privateAlerts ? 'On' : 'Off'}
         </button>
       </div>
-      <div className="tx" style={{ borderBottom: role === 'admin' ? undefined : 0 }}>
+      <div className="tx" style={{ padding: '12px 0', borderBottom: role === 'admin' ? undefined : 0 }}>
         <div style={{ flex: 1 }}>
-          <b>10-Day Cycle Reminders</b>
+          <b style={{ fontSize: '15px' }}>10-Day Cycle Reminders</b>
           <div className="mu">Highlight upcoming daily payment deadlines</div>
         </div>
         <button
           type="button"
-          className={`btn sm ${groupReminders ? '' : 'o'}`}
+          className={`bpa-settings-toggle ${groupReminders ? '' : 'off'}`}
           onClick={() => setGroupReminders((prev) => !prev)}
         >
           {groupReminders ? 'On' : 'Off'}
@@ -516,7 +517,9 @@ export const ProfileView: React.FC<{
   onOpenWallet?: () => void;
   onOpenWishlist?: () => void;
   onOpenAdminSettings?: () => void;
-  onRequireAuth: (mode: AuthModalMode, msg?: string) => void;
+  onAuthenticated: (state: AppState) => void;
+  onToast: (msg: string) => void;
+  onRequireAuth?: (mode: AuthModalMode, msg?: string) => void;
   onLogout: () => void;
   onReset: () => void;
 }> = ({
@@ -527,85 +530,64 @@ export const ProfileView: React.FC<{
   onOpenWallet,
   onOpenWishlist,
   onOpenAdminSettings,
-  onRequireAuth,
+  onAuthenticated,
+  onToast,
   onLogout,
   onReset,
 }) => (
   <>
     <PageTop title="Profile, Settings & Account" />
-    <div className="card row sp" style={{ flexWrap: 'wrap', gap: '10px' }}>
-      <div className="row">
-        <MerchantInitial name={name} />
-        <div>
-          <h3>{name}</h3>
-          <span className="bd" style={{ textTransform: 'capitalize' }}>
-            {role} Account
-          </span>
+    <div className="buyoll-profile-wrap">
+      <div className="bpa-settings-card row sp" style={{ flexWrap: 'wrap', gap: '10px' }}>
+        <div className="row">
+          <MerchantInitial name={name} />
+          <div>
+            <h3>{name}</h3>
+            <span className="bd" style={{ textTransform: 'capitalize' }}>
+              {role} Account
+            </span>
+          </div>
+        </div>
+        <div className="row" style={{ flexWrap: 'wrap' }}>
+          {onOpenWishlist && (
+            <button type="button" className="btn o sm" onClick={onOpenWishlist}>
+              ❤️ My Wishlist ({wishlistCount})
+            </button>
+          )}
+          {onOpenWallet && role !== 'admin' && (
+            <button type="button" className="btn y sm" onClick={onOpenWallet}>
+              👛 My Private Wallet
+              {typeof walletBalance === 'number' ? ` (${K(walletBalance)})` : ''}
+            </button>
+          )}
         </div>
       </div>
-      <div className="row" style={{ flexWrap: 'wrap' }}>
-        {onOpenWishlist && (
-          <button type="button" className="btn o sm" onClick={onOpenWishlist}>
-            ❤️ My Wishlist ({wishlistCount})
-          </button>
-        )}
-        {onOpenWallet && role !== 'admin' && (
-          <button type="button" className="btn y sm" onClick={onOpenWallet}>
-            👛 My Private Wallet
-            {typeof walletBalance === 'number' ? ` (${K(walletBalance)})` : ''}
-          </button>
-        )}
-      </div>
-    </div>
 
-    <div className="card">
-      <h3>Sign Up / Register &amp; Login</h3>
-      <p className="mu" style={{ margin: '4px 0 10px' }}>
-        Create a new account or log in to a different Member, Merchant, Lender, or Admin dashboard.
-      </p>
-      <div className="row" style={{ flexWrap: 'wrap' }}>
-        <button type="button" className="btn y sm" onClick={() => onRequireAuth('member-register')}>
-          Member Sign Up
+      <BuyollProfileAuth
+        initialRole={role}
+        onAuthenticated={onAuthenticated}
+        onToast={onToast}
+      />
+
+      <ProfileSettingsPanel role={role} onOpenAdminSettings={onOpenAdminSettings} />
+
+      <div className="bpa-settings-card">
+        <h3>Session &amp; Security</h3>
+        <p className="mu" style={{ margin: '4px 0 10px' }}>
+          Sign out of your private {role} session or reset demo marketplace data.
+        </p>
+        <button type="button" className="btn bl" onClick={onLogout}>
+          Log out
         </button>
-        <button type="button" className="btn sm" onClick={() => onRequireAuth('member-login')}>
-          Member Login
-        </button>
-        <button type="button" className="btn o sm" onClick={() => onRequireAuth('merchant-register')}>
-          Merchant Sign Up
-        </button>
-        <button type="button" className="btn o sm" onClick={() => onRequireAuth('merchant')}>
-          Merchant Login
-        </button>
-        <button type="button" className="btn o sm" onClick={() => onRequireAuth('lender-register')}>
-          Lender Sign Up
-        </button>
-        <button type="button" className="btn o sm" onClick={() => onRequireAuth('lender')}>
-          Lender Login
-        </button>
-        <button type="button" className="btn o sm" onClick={() => onRequireAuth('admin')}>
-          Admin Login
+        <button
+          type="button"
+          className="btn o bl"
+          style={{ marginTop: '8px' }}
+          onClick={onReset}
+        >
+          Reset demo data
         </button>
       </div>
-    </div>
-
-    <ProfileSettingsPanel role={role} onOpenAdminSettings={onOpenAdminSettings} />
-
-    <div className="card">
-      <h3>Session &amp; Security</h3>
-      <p className="mu" style={{ margin: '4px 0 10px' }}>
-        Sign out of your private {role} session or reset demo marketplace data.
-      </p>
-      <button type="button" className="btn bl" onClick={onLogout}>
-        Log out
-      </button>
-      <button
-        type="button"
-        className="btn o bl"
-        style={{ marginTop: '8px' }}
-        onClick={onReset}
-      >
-        Reset demo data
-      </button>
     </div>
   </>
 );
