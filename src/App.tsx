@@ -1,8 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api/client';
-import { AdminView } from './components/AdminView';
 import { Footer } from './components/Footer';
 import { LenderView } from './components/LenderView';
+
+const AdminView = lazy(() =>
+  import('./components/AdminView').then((m) => ({ default: m.AdminView }))
+);
 import { AuthModalMode, LoginView } from './components/LoginView';
 import { MemberView } from './components/MemberView';
 import { MerchantView } from './components/MerchantView';
@@ -199,10 +202,13 @@ export default function App() {
 
   const handleRequireAuth = useCallback(
     (mode: AuthModalMode, msg?: string) => {
+      if (mode === 'admin' && !state.isAdminOwner) {
+        return;
+      }
       setAuthModalMode(mode);
       if (msg) showToast(msg);
     },
-    [showToast]
+    [showToast, state.isAdminOwner]
   );
 
   const handleAuthenticated = useCallback((nextState: AppState) => {
@@ -1222,77 +1228,80 @@ export default function App() {
           />
         )}
 
-        {state.role === 'admin' && state.view !== 'track' && state.view !== 'prod' && (
-          <AdminView
-            state={state}
-            merchants={merchants}
-            onGo={go}
-            onApproveDeposit={(id) => void handleDecideDeposit(id, true)}
-            onOpenDeclineDeposit={(id) => setModal({ type: 'declineDeposit', id })}
-            onTogglePlan={(merchant) =>
-              void api
-                .adminTogglePlan(merchant)
-                .then(syncServerState)
-                .catch((e) => showToast(e instanceof Error ? e.message : 'Failed'))
-            }
-            onToggleSuspend={(merchant) =>
-              void api
-                .adminToggleSuspend(merchant)
-                .then(syncServerState)
-                .catch((e) => showToast(e instanceof Error ? e.message : 'Failed'))
-            }
-            onToggleHideProduct={(pid) =>
-              void api
-                .adminToggleHide(pid)
-                .then(syncServerState)
-                .catch((e) => showToast(e instanceof Error ? e.message : 'Failed'))
-            }
-            onToggleFeatureProduct={(pid) =>
-              void api
-                .adminToggleFeature(pid)
-                .then(syncServerState)
-                .catch((e) => showToast(e instanceof Error ? e.message : 'Failed'))
-            }
-            onTogglePromoteProduct={(pid) =>
-              void api
-                .adminTogglePromote(pid)
-                .then(syncServerState)
-                .catch((e) => showToast(e instanceof Error ? e.message : 'Failed'))
-            }
-            onRemoveProduct={(pid) =>
-              void api
-                .adminRemoveProduct(pid)
-                .then(syncServerState)
-                .catch((e) => showToast(e instanceof Error ? e.message : 'Failed'))
-            }
-            onSaveSettings={(till, banner) =>
-              void api
-                .adminSaveSettings(till, banner)
-                .then((next) => {
-                  syncServerState(next);
-                  showToast('Settings saved');
-                })
-                .catch((e) => showToast(e instanceof Error ? e.message : 'Failed'))
-            }
-            onSaveCampaigns={handleAdminSaveCampaigns}
-            onSaveTickerSettings={handleSaveTickerSettings}
-            onCreateTickerItem={handleCreateTickerItem}
-            onUpdateTickerItem={handleUpdateTickerItem}
-            onDeleteTickerItem={handleDeleteTickerItem}
-            onReorderTickerItems={handleReorderTickerItems}
-            onToggleWishlist={(pid) => void handleToggleWishlist(pid)}
-            settings={effectiveSettings}
-            savingSettings={savingSettings}
-            onUpdateSettings={handleUpdateSettings}
-            onOpenNotifications={() => void handleOpenNotifications()}
-            onOpenCycleTracking={handleOpenCycleTracking}
-            onAuthenticated={handleAuthenticated}
-            onToast={showToast}
-            onRequireAuth={handleRequireAuth}
-            loggingOut={loggingOut}
-            onLogout={(allDevices) => void handleLogout(allDevices)}
-            onReset={() => void handleReset()}
-          />
+        {state.role === 'admin' && state.isAdminOwner === true && state.view !== 'track' && state.view !== 'prod' && (
+          <Suspense fallback={<div className="card mu">Loading...</div>}>
+            <AdminView
+              state={state}
+              merchants={merchants}
+              onGo={go}
+              onApproveDeposit={(id) => void handleDecideDeposit(id, true)}
+              onOpenDeclineDeposit={(id) => setModal({ type: 'declineDeposit', id })}
+              onTogglePlan={(merchant) =>
+                void api
+                  .adminTogglePlan(merchant)
+                  .then(syncServerState)
+                  .catch((e) => showToast(e instanceof Error ? e.message : 'Failed'))
+              }
+              onToggleSuspend={(merchant) =>
+                void api
+                  .adminToggleSuspend(merchant)
+                  .then(syncServerState)
+                  .catch((e) => showToast(e instanceof Error ? e.message : 'Failed'))
+              }
+              onToggleHideProduct={(pid) =>
+                void api
+                  .adminToggleHide(pid)
+                  .then(syncServerState)
+                  .catch((e) => showToast(e instanceof Error ? e.message : 'Failed'))
+              }
+              onToggleFeatureProduct={(pid) =>
+                void api
+                  .adminToggleFeature(pid)
+                  .then(syncServerState)
+                  .catch((e) => showToast(e instanceof Error ? e.message : 'Failed'))
+              }
+              onTogglePromoteProduct={(pid) =>
+                void api
+                  .adminTogglePromote(pid)
+                  .then(syncServerState)
+                  .catch((e) => showToast(e instanceof Error ? e.message : 'Failed'))
+              }
+              onRemoveProduct={(pid) =>
+                void api
+                  .adminRemoveProduct(pid)
+                  .then(syncServerState)
+                  .catch((e) => showToast(e instanceof Error ? e.message : 'Failed'))
+              }
+              onSaveSettings={(till, banner) =>
+                void api
+                  .adminSaveSettings(till, banner)
+                  .then((next) => {
+                    syncServerState(next);
+                    showToast('Settings saved');
+                  })
+                  .catch((e) => showToast(e instanceof Error ? e.message : 'Failed'))
+              }
+              onSaveCampaigns={handleAdminSaveCampaigns}
+              onSaveTickerSettings={handleSaveTickerSettings}
+              onCreateTickerItem={handleCreateTickerItem}
+              onUpdateTickerItem={handleUpdateTickerItem}
+              onDeleteTickerItem={handleDeleteTickerItem}
+              onReorderTickerItems={handleReorderTickerItems}
+              onToggleWishlist={(pid) => void handleToggleWishlist(pid)}
+              onSyncState={syncServerState}
+              settings={effectiveSettings}
+              savingSettings={savingSettings}
+              onUpdateSettings={handleUpdateSettings}
+              onOpenNotifications={() => void handleOpenNotifications()}
+              onOpenCycleTracking={handleOpenCycleTracking}
+              onAuthenticated={handleAuthenticated}
+              onToast={showToast}
+              onRequireAuth={handleRequireAuth}
+              loggingOut={loggingOut}
+              onLogout={(allDevices) => void handleLogout(allDevices)}
+              onReset={() => void handleReset()}
+            />
+          </Suspense>
         )}
       </main>
 
@@ -1368,6 +1377,7 @@ export default function App() {
         >
           <LoginView
             initialMode={authModalMode}
+            isAdminOwner={Boolean(state.isAdminOwner)}
             onAuthenticated={handleAuthenticated}
             onToast={showToast}
             onClose={() => setAuthModalMode(null)}

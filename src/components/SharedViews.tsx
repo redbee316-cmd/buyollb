@@ -662,6 +662,7 @@ export const WishlistView: React.FC<{
 export const ProfileView: React.FC<{
   name: string;
   role: Role;
+  isAdminOwner?: boolean;
   walletBalance?: number;
   wishlistCount?: number;
   settings?: UserSettings;
@@ -681,6 +682,7 @@ export const ProfileView: React.FC<{
 }> = ({
   name,
   role,
+  isAdminOwner = false,
   walletBalance,
   wishlistCount = 0,
   settings,
@@ -693,6 +695,7 @@ export const ProfileView: React.FC<{
   onOpenAdminSettings,
   onAuthenticated,
   onToast,
+  onRequireAuth,
   loggingOut = false,
   onLogout,
   onReset,
@@ -735,8 +738,27 @@ export const ProfileView: React.FC<{
         </div>
       </div>
 
+      {isAdminOwner && role !== 'admin' && onRequireAuth && (
+        <div className="bpa-settings-card row sp" style={{ flexWrap: 'wrap', gap: '10px' }}>
+          <div>
+            <h3>Admin</h3>
+            <p className="mu" style={{ margin: '2px 0 0' }}>
+              Owner account verified. Enter your admin password to open the Admin dashboard.
+            </p>
+          </div>
+          <button
+            type="button"
+            className="btn y sm"
+            onClick={() => onRequireAuth('admin')}
+          >
+            Admin Login
+          </button>
+        </div>
+      )}
+
       <BuyollProfileAuth
         initialRole={role}
+        allowAdminLogin={Boolean(isAdminOwner)}
         onAuthenticated={onAuthenticated}
         onToast={onToast}
       />

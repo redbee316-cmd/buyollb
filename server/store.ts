@@ -4,6 +4,7 @@ import path from 'node:path';
 import { DEFAULT_TILLS, LN, PL, defState } from '../src/utils/defaults.ts';
 export { PROMO_TIERS, type PromoTierId } from '../src/utils/defaults.ts';
 import type {
+  AdminAuditEntry,
   AiInquiry,
   AppState,
   AuditLogEntry,
@@ -38,6 +39,13 @@ import {
   resolveProductCampaignPricing,
 } from '../shared/promotions.ts';
 import { DEFAULT_TICKER_SETTINGS } from '../shared/ticker.ts';
+import {
+  type AdminCredentialRecord,
+  isValidEmailAddress,
+  isVerifiedOwnerSession,
+  normalizeEmail,
+  verifyAdminPasswordConstantTime,
+} from './adminAuth.ts';
 import { applyAdditiveMigrations } from './migrations.ts';
 import {
   BM,
@@ -55,6 +63,8 @@ export interface StoredUser {
   id: string;
   username: string;
   name: string;
+  email?: string;
+  emailVerified?: boolean;
   phone?: string;
   role: Exclude<Role, 'admin'>;
   merchantName?: string;
@@ -81,9 +91,13 @@ export interface StoredSession {
   userId: string;
   role: Role;
   name: string;
+  email?: string;
+  emailVerified?: boolean;
   merchantName?: string;
   lenderId?: number;
   createdAt: number;
+  adminVerifiedAt?: number;
+  lastActivityAt?: number;
   exp: number;
 }
 
@@ -107,7 +121,7 @@ export interface AuthAuditEntry {
 
 export interface ServerDatabase {
   v: number;
-  adminCredential: { salt: string; hash: string; canonicalHash?: string } | null;
+  adminCredential: AdminCredentialRecord | null;
   revokedTokens: string[];
   sessions: Record<string, StoredSession>;
   myByUser: Record<string, MyGroupEntry[]>;
@@ -130,6 +144,7 @@ export interface ServerDatabase {
   revenueLedger: RevenueEntry[];
   auditLog: AuditLogEntry[];
   authAuditLog?: AuthAuditEntry[];
+  adminAuditLog?: AdminAuditEntry[];
   idempotencyKeys: Record<
     string,
     {
@@ -306,7 +321,10 @@ function createInitialLendersDb(baseLw: number): RoleDatabase {
   };
 }
 
-function createInitialDb(preserveAdmin?: { salt: string; hash: string; canonicalHash?: string } | null): ServerDatabase {
+function createInitialDb(
+  preserveAdmin?: AdminCredentialRecord | null,
+  preserveAdminAudit?: AdminAuditEntry[]
+): ServerDatabase {
   const base = defState();
   return {
     v: 5,
@@ -337,6 +355,7 @@ function createInitialDb(preserveAdmin?: { salt: string; hash: string; canonical
     revenueLedger: [],
     auditLog: [],
     authAuditLog: [],
+    adminAuditLog: preserveAdminAudit ?? [],
     idempotencyKeys: {},
     usersCount: base.users,
     hidden: [],
@@ -527,13 +546,19 @@ export function recordAuthAudit(
 
 export function getPrivateNotificationsForSession(
   db: ServerDatabase,
-  session: { userId: string; role: Role }
+  session: { userId: string; role: Role; email?: string; emailVerified?: boolean }
 ): NotificationItem[] {
+  const isEffectiveAdmin =
+    session.role === 'admin' && isVerifiedOwnerSession(session, findUserById(session.userId));
   return db.nt
     .filter((n) => {
-      if (session.role === 'admin') {
-        return n.r === 'admin' && (!n.userId || n.userId === 'usr-admin');
+      if (isEffectiveAdmin) {
+        return (
+          n.r === 'admin' &&
+          (!n.userId || n.userId === 'usr-admin' || n.userId === session.userId)
+        );
       }
+      if (session.role === 'admin') return false;
       return n.userId === session.userId;
     })
     .map(({ userId: _uid, ...clean }) => clean);
@@ -556,9 +581,11 @@ export function getGroupModerator(
 
 export function isGroupModerator(
   g: ProductGroup,
-  session: { userId: string; role: Role; name: string }
+  session: { userId: string; role: Role; name: string; email?: string; emailVerified?: boolean }
 ): boolean {
-  if (session.role === 'admin') return true;
+  if (session.role === 'admin') {
+    return isVerifiedOwnerSession(session, findUserById(session.userId));
+  }
   if (session.role !== 'member') return false;
   const mod = getGroupModerator(g);
   if (!mod) return false;
@@ -567,10 +594,19 @@ export function isGroupModerator(
 
 export function canViewProductInsights(
   product: Product,
-  session?: { userId: string; role: Role; name: string; merchantName?: string }
+  session?: {
+    userId: string;
+    role: Role;
+    name: string;
+    merchantName?: string;
+    email?: string;
+    emailVerified?: boolean;
+  }
 ): boolean {
   if (!session) return false;
-  if (session.role === 'admin') return true;
+  if (session.role === 'admin') {
+    return isVerifiedOwnerSession(session, findUserById(session.userId));
+  }
   if (session.role === 'merchant') {
     const ownerName = session.merchantName || session.name;
     return product.m === ownerName;
@@ -580,7 +616,14 @@ export function canViewProductInsights(
 
 export function getScopedAiHistory(
   product: Product,
-  session?: { userId: string; role: Role; name: string; merchantName?: string }
+  session?: {
+    userId: string;
+    role: Role;
+    name: string;
+    merchantName?: string;
+    email?: string;
+    emailVerified?: boolean;
+  }
 ): AiInquiry[] {
   const all = product.aiInquiries || [];
   if (canViewProductInsights(product, session)) {
@@ -590,10 +633,22 @@ export function getScopedAiHistory(
   return all.filter((item) => item.userId === session.userId);
 }
 
-export const AUTH_USERNAME_REGEX = /^[a-zA-Z0-9._-]+$/;
+export const AUTH_USERNAME_REGEX = /^(?:[a-zA-Z0-9._-]{3,40}|[^\s@]+@[^\s@]+\.[^\s@]+)$/;
+export const AUTH_STANDARD_USERNAME_REGEX = /^[a-zA-Z0-9._-]+$/;
 export const AUTH_MIN_USERNAME = 3;
-export const AUTH_MAX_USERNAME = 40;
+export const AUTH_MAX_USERNAME = 80;
 export const AUTH_MIN_PASSWORD = 4;
+
+export function isValidUsernameOrEmail(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (trimmed.length < AUTH_MIN_USERNAME || trimmed.length > AUTH_MAX_USERNAME) return false;
+  if (isValidEmailAddress(trimmed)) return true;
+  return (
+    trimmed.length <= 40 &&
+    AUTH_STANDARD_USERNAME_REGEX.test(trimmed) &&
+    /[a-zA-Z0-9]/.test(trimmed)
+  );
+}
 
 export function checkUsernameAvailability(username: string): {
   available: boolean;
@@ -606,13 +661,13 @@ export function checkUsernameAvailability(username: string): {
   if (trimmedUser.length < AUTH_MIN_USERNAME || trimmedUser.length > AUTH_MAX_USERNAME) {
     return {
       available: false,
-      reason: `Username must be between ${AUTH_MIN_USERNAME} and ${AUTH_MAX_USERNAME} characters.`,
+      reason: `Username or email must be between ${AUTH_MIN_USERNAME} and ${AUTH_MAX_USERNAME} characters.`,
     };
   }
-  if (!AUTH_USERNAME_REGEX.test(trimmedUser) || canonUser.length < AUTH_MIN_USERNAME || !/[a-zA-Z0-9]/.test(trimmedUser)) {
+  if (!isValidUsernameOrEmail(trimmedUser) || canonUser.length < AUTH_MIN_USERNAME) {
     return {
       available: false,
-      reason: 'Use letters, numbers, and . _ - only (at least 3 letters/numbers).',
+      reason: 'Use a valid email address or letters, numbers, and . _ - only (min 3 characters).',
     };
   }
   if (['admin', 'administrator', 'root'].includes(canonUser)) {
@@ -627,7 +682,8 @@ export function checkUsernameAvailability(username: string): {
       u.username.toLowerCase() === lowerUser ||
       canonicalUsername(u.username) === canonUser ||
       u.name.toLowerCase() === lowerUser ||
-      canonicalUsername(u.name) === canonUser
+      canonicalUsername(u.name) === canonUser ||
+      (u.email && normalizeEmail(u.email) === lowerUser)
     ) {
       return {
         available: false,
@@ -640,7 +696,7 @@ export function checkUsernameAvailability(username: string): {
 
 /**
  * Enforces global uniqueness across Members, Merchants, Lenders, and Admin:
- * - No two users may have the same or visually similar username.
+ * - No two users may have the same or visually similar username/email.
  * - No two users may have the same or visually similar password.
  */
 export function validateUniqueCredentials(username: string, password: string): {
@@ -657,14 +713,14 @@ export function validateUniqueCredentials(username: string, password: string): {
     return {
       field: 'username',
       code: 'USERNAME_INVALID',
-      message: `Username must be between ${AUTH_MIN_USERNAME} and ${AUTH_MAX_USERNAME} characters.`,
+      message: `Username or email must be between ${AUTH_MIN_USERNAME} and ${AUTH_MAX_USERNAME} characters.`,
     };
   }
-  if (!AUTH_USERNAME_REGEX.test(trimmedUser) || canonUser.length < AUTH_MIN_USERNAME || !/[a-zA-Z0-9]/.test(trimmedUser)) {
+  if (!isValidUsernameOrEmail(trimmedUser) || canonUser.length < AUTH_MIN_USERNAME) {
     return {
       field: 'username',
       code: 'USERNAME_INVALID',
-      message: 'Letters, numbers, and . _ - only (at least 3 letters/numbers).',
+      message: 'Use a valid email address or letters, numbers, and . _ - only (min 3 characters).',
     };
   }
   if (canonPass.length < 3) {
@@ -689,7 +745,8 @@ export function validateUniqueCredentials(username: string, password: string): {
       u.username.toLowerCase() === lowerUser ||
       canonicalUsername(u.username) === canonUser ||
       u.name.toLowerCase() === lowerUser ||
-      canonicalUsername(u.name) === canonUser
+      canonicalUsername(u.name) === canonUser ||
+      (u.email && normalizeEmail(u.email) === lowerUser)
     ) {
       return {
         field: 'username',
@@ -723,8 +780,9 @@ export function validateUniqueCredentials(username: string, password: string): {
   const db = getDb();
   if (db.adminCredential) {
     if (
-      verifyPassword(password, db.adminCredential.salt, db.adminCredential.hash) ||
-      (db.adminCredential.canonicalHash &&
+      verifyAdminPasswordConstantTime(password, db.adminCredential, verifyPassword) ||
+      (db.adminCredential.salt &&
+        db.adminCredential.canonicalHash &&
         verifyPassword(canonPass, db.adminCredential.salt, db.adminCredential.canonicalHash))
     ) {
       return {
@@ -771,8 +829,9 @@ export function validatePasswordReset(targetUser: StoredUser, newPassword: strin
   const db = getDb();
   if (db.adminCredential) {
     if (
-      verifyPassword(newPassword, db.adminCredential.salt, db.adminCredential.hash) ||
-      (db.adminCredential.canonicalHash &&
+      verifyAdminPasswordConstantTime(newPassword, db.adminCredential, verifyPassword) ||
+      (db.adminCredential.salt &&
+        db.adminCredential.canonicalHash &&
         verifyPassword(canonPass, db.adminCredential.salt, db.adminCredential.canonicalHash))
     ) {
       return 'This password is already in use on the platform. Please choose a different password.';
@@ -806,6 +865,7 @@ export function getDb(): ServerDatabase {
           sessions: raw.sessions || {},
           auditLog: raw.auditLog || [],
           authAuditLog: raw.authAuditLog || [],
+          adminAuditLog: raw.adminAuditLog || [],
           idempotencyKeys: raw.idempotencyKeys || {},
           revokedTokens: (raw.revokedTokens || []).slice(-500),
           userSettings: raw.userSettings || {},
@@ -895,8 +955,9 @@ export function deleteAllUserSessions(userId: string): number {
 export function resetDemoDb(keepAdmin = true) {
   const current = getDb();
   const savedAdmin = keepAdmin ? current.adminCredential : null;
+  const savedAdminAudit = keepAdmin ? current.adminAuditLog || [] : [];
   const base = defState();
-  dbCache = createInitialDb(savedAdmin);
+  dbCache = createInitialDb(savedAdmin, savedAdminAudit);
   membersCache = createInitialMembersDb(base.wallet);
   merchantsCache = createInitialMerchantsDb(base.mw);
   lendersCache = createInitialLendersDb(base.lw);
@@ -977,7 +1038,15 @@ export function getMerchantPlan(
 
 export function buildClientState(
   db: ServerDatabase,
-  session: { userId: string; role: Role; name: string; merchantName?: string; lenderId?: number }
+  session: {
+    userId: string;
+    role: Role;
+    name: string;
+    merchantName?: string;
+    lenderId?: number;
+    email?: string;
+    emailVerified?: boolean;
+  }
 ): AppState {
   const membersDb = getMembersDb();
   const merchantsDb = getMerchantsDb();
@@ -986,21 +1055,27 @@ export function buildClientState(
   const currentMember = membersDb.users.find((u) => u.id === session.userId);
   const currentMerchant = merchantsDb.users.find((u) => u.id === session.userId);
   const currentLender = lendersDb.users.find((u) => u.id === session.userId);
+  const currentUserRecord = currentMember || currentMerchant || currentLender || findUserById(session.userId);
+
+  const isAdminOwner = isVerifiedOwnerSession(session, currentUserRecord);
+  const isEffectiveAdmin = session.role === 'admin' && isAdminOwner;
+  const effectiveRole: Role | null =
+    session.role === 'admin' && !isEffectiveAdmin ? null : session.role;
 
   const memberWallet =
-    session.role === 'member'
+    effectiveRole === 'member'
       ? currentMember?.wallet ?? 0
       : membersDb.users[0]?.wallet ?? 1250;
   const merchantWallet =
-    session.role === 'merchant'
+    effectiveRole === 'merchant'
       ? currentMerchant?.wallet ?? 0
       : merchantsDb.users[0]?.wallet ?? 12450;
   const lenderWallet =
-    session.role === 'lender'
+    effectiveRole === 'lender'
       ? currentLender?.wallet ?? 0
       : lendersDb.users[0]?.wallet ?? 5000;
 
-  const myGroups = session.role === 'member' ? db.myByUser[session.userId] || [] : [];
+  const myGroups = effectiveRole === 'member' ? db.myByUser[session.userId] || [] : [];
 
   const now = Date.now();
   const activeFeatIds = db.products
@@ -1024,7 +1099,7 @@ export function buildClientState(
     const activeCampaign = resolveProductCampaignPricing(p, campaignSettings, now);
     const effectivePrice = activeCampaign ? activeCampaign.campaignPrice : p.p;
     const isOwnerOrAdmin =
-      session.role === 'admin' || (session.role === 'merchant' && p.m === merchantNameForSession);
+      isEffectiveAdmin || (effectiveRole === 'merchant' && p.m === merchantNameForSession);
     const giftEval = evaluateFreeGift(p, now);
     const publicGift = giftEval.available ? p.freeGift : isOwnerOrAdmin ? p.freeGift : null;
 
@@ -1046,11 +1121,11 @@ export function buildClientState(
           return {
             ...g,
             moderatorVotes: counts,
-            myModVote: session.role === 'member' ? groupVotes[session.userId] : undefined,
+            myModVote: effectiveRole === 'member' ? groupVotes[session.userId] : undefined,
             r: g.r.map((m) => {
               const { userId, ...cleanMember } = m as GroupMember & { userId?: string };
               const isCurrentMember =
-                session.role === 'member' &&
+                effectiveRole === 'member' &&
                 (userId ? userId === session.userId : m.n === session.name);
               return {
                 ...cleanMember,
@@ -1065,7 +1140,7 @@ export function buildClientState(
 
   const groupPaymentsForUser = db.groupPayments.map((gp) => ({
     ...gp,
-    isMe: session.role === 'member' ? gp.memberName === session.name : gp.isMe,
+    isMe: effectiveRole === 'member' ? gp.memberName === session.name : gp.isMe,
   }));
 
   const lrForUser = db.lr.map((r) => {
@@ -1073,7 +1148,7 @@ export function buildClientState(
       (r.userId ? membersDb.users.find((u) => u.id === r.userId) : undefined) ||
       membersDb.users.find((u) => u.name.toLowerCase() === r.by.toLowerCase());
     const canSeeBorrowerWallet =
-      session.role === 'admin' ||
+      isEffectiveAdmin ||
       (r.approvedByUserId && r.approvedByUserId === session.userId) ||
       (r.userId && r.userId === session.userId);
     return {
@@ -1082,7 +1157,7 @@ export function buildClientState(
       phone: r.phone || matchedMember?.phone || '',
       borrowerWalletBalance: canSeeBorrowerWallet ? (matchedMember?.wallet ?? 0) : undefined,
       me:
-        session.role === 'member' &&
+        effectiveRole === 'member' &&
         ((r.userId && r.userId === session.userId) || r.by === session.name)
           ? 1
           : r.me,
@@ -1101,9 +1176,9 @@ export function buildClientState(
 
   const visibleJoinRequests: PendingJoinRequest[] = (db.joinRequests || [])
     .filter((jr) => {
-      if (session.role === 'admin') return true;
+      if (isEffectiveAdmin) return true;
       if (jr.userId === session.userId) return true;
-      if (session.role === 'member') {
+      if (effectiveRole === 'member') {
         const prod = db.products.find((p) => p.id === jr.pid);
         const grp = prod?.g.find((g) => g.n === jr.gn);
         if (!grp) return false;
@@ -1120,48 +1195,45 @@ export function buildClientState(
     }));
 
   const effectivePlan =
-    session.role === 'merchant'
+    effectiveRole === 'merchant'
       ? getMerchantPlan(currentMerchant, db)
       : db.plan;
 
-  const merchantPlans =
-    session.role === 'admin'
-      ? Object.fromEntries(
-          merchantsDb.users.map((u) => {
-            const mp = getMerchantPlan(u, db);
-            return [
-              u.merchantName || u.name,
-              {
-                n: mp.n,
-                term: mp.term || 'Monthly',
-                active: isPlanCurrentlyActive(mp),
-                exp: mp.exp,
-                max: mp.max,
-              },
-            ];
-          })
-        )
-      : undefined;
+  const merchantPlans = isEffectiveAdmin
+    ? Object.fromEntries(
+        merchantsDb.users.map((u) => {
+          const mp = getMerchantPlan(u, db);
+          return [
+            u.merchantName || u.name,
+            {
+              n: mp.n,
+              term: mp.term || 'Monthly',
+              active: isPlanCurrentlyActive(mp),
+              exp: mp.exp,
+              max: mp.max,
+            },
+          ];
+        })
+      )
+    : undefined;
 
-  const visibleDeposits =
-    session.role === 'admin'
-      ? db.deposits
-      : db.deposits.filter((d) =>
-          d.userId
-            ? d.userId === session.userId
-            : d.by === session.name && (d.role || 'member') === session.role
-        );
+  const visibleDeposits = isEffectiveAdmin
+    ? db.deposits
+    : db.deposits.filter((d) =>
+        d.userId
+          ? d.userId === session.userId
+          : d.by === session.name && (d.role || 'member') === effectiveRole
+      );
 
-  const visibleTx =
-    session.role === 'admin'
-      ? db.tx
-      : db.tx.filter((t) =>
-          t.userId ? t.userId === session.userId : (t.r || 'member') === session.role
-        );
+  const visibleTx = isEffectiveAdmin
+    ? db.tx
+    : db.tx.filter((t) =>
+        t.userId ? t.userId === session.userId : (t.r || 'member') === effectiveRole
+      );
 
   return {
     v: 5,
-    role: session.role,
+    role: effectiveRole,
     tab: 'home',
     view: null,
     sel: null,
@@ -1170,8 +1242,8 @@ export function buildClientState(
     cf: 'All',
     q: '',
     wallet: memberWallet,
-    loanCredit: session.role === 'member' ? (currentMember?.loanCredit ?? 0) : 0,
-    memberCode: session.role === 'member' ? (currentMember?.memberCode || 'BUY-M-001') : undefined,
+    loanCredit: effectiveRole === 'member' ? (currentMember?.loanCredit ?? 0) : 0,
+    memberCode: effectiveRole === 'member' ? (currentMember?.memberCode || 'BUY-M-001') : undefined,
     mw: merchantWallet,
     lw: lenderWallet,
     nt: privateNotifications,
@@ -1196,6 +1268,8 @@ export function buildClientState(
     till: db.till,
     banner: db.banner,
     currentUserId: session.userId,
+    isAdminOwner: isAdminOwner ? true : undefined,
+    adminAuditLog: isEffectiveAdmin ? (db.adminAuditLog || []) : undefined,
     lenderId: currentLender?.lenderId ?? session.lenderId,
     lenders: buildAllLendersList(),
     registeredMembers: membersDb.users.map((u) => u.username),
@@ -1204,25 +1278,23 @@ export function buildClientState(
     wishlist: userWishlist,
     joinRequests: visibleJoinRequests,
     merchantPlans,
-    revenueLedger: session.role === 'admin' ? (db.revenueLedger || []) : undefined,
+    revenueLedger: isEffectiveAdmin ? (db.revenueLedger || []) : undefined,
     settings: getUserSettings(db, session.userId),
     campaignSettings,
     giftCatalog: (db.giftCatalog || DEFAULT_GIFT_CATALOG).filter((g) => g.active !== false),
     orders: (db.orders || []).filter((o) => {
-      if (session.role === 'admin') return true;
-      if (session.role === 'merchant') return o.merchant === merchantNameForSession;
-      if (session.role === 'member') return o.userId ? o.userId === session.userId : o.buyerName === session.name;
+      if (isEffectiveAdmin) return true;
+      if (effectiveRole === 'merchant') return o.merchant === merchantNameForSession;
+      if (effectiveRole === 'member') return o.userId ? o.userId === session.userId : o.buyerName === session.name;
       return false;
     }),
-    tickerItems:
-      session.role === 'admin'
-        ? (db.tickerItems || []).slice().sort((a, b) => a.priority - b.priority)
-        : undefined,
-    tickerSettings:
-      session.role === 'admin'
-        ? db.tickerSettings || { ...DEFAULT_TICKER_SETTINGS }
-        : undefined,
-    verifiedShops: session.role === 'admin' ? getVerifiedShops(db) : undefined,
+    tickerItems: isEffectiveAdmin
+      ? (db.tickerItems || []).slice().sort((a, b) => a.priority - b.priority)
+      : undefined,
+    tickerSettings: isEffectiveAdmin
+      ? db.tickerSettings || { ...DEFAULT_TICKER_SETTINGS }
+      : undefined,
+    verifiedShops: isEffectiveAdmin ? getVerifiedShops(db) : undefined,
   };
 }
 

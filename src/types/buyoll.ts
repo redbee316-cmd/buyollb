@@ -372,6 +372,25 @@ export interface AuditLogEntry {
   timestamp: string;
 }
 
+export type AdminAuditEvent =
+  | 'ADMIN_LOGIN_SUCCESS'
+  | 'ADMIN_LOGIN_FAILURE'
+  | 'ADMIN_LOGIN_LOCKOUT'
+  | 'ADMIN_PASSWORD_CHANGED'
+  | 'ADMIN_LOGOUT'
+  | 'ADMIN_STALE_SESSION_INVALIDATED'
+  | 'ADMIN_ACCESS_DENIED';
+
+export interface AdminAuditEntry {
+  id: string;
+  event: AdminAuditEvent;
+  email?: string;
+  userId?: string;
+  ip?: string;
+  detail?: string;
+  timestamp: string;
+}
+
 export interface LenderInfo {
   id: number;
   n: string;
@@ -416,6 +435,8 @@ export interface AppState {
   till: string;
   banner: string;
   currentUserId?: string;
+  isAdminOwner?: boolean;
+  adminAuditLog?: AdminAuditEntry[];
   lenderId?: number;
   lenders?: LenderInfo[];
   registeredMembers?: string[];

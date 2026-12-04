@@ -82,6 +82,7 @@ export const LenderView: React.FC<LenderViewProps> = ({
       <ProfileView
         name={state.name}
         role="lender"
+        isAdminOwner={state.isAdminOwner}
         walletBalance={state.lw}
         wishlistCount={wishlistCount}
         settings={settings}

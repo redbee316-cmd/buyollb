@@ -165,6 +165,7 @@ export const MerchantView: React.FC<MerchantViewProps> = ({
       <ProfileView
         name={state.name}
         role="merchant"
+        isAdminOwner={state.isAdminOwner}
         walletBalance={state.mw}
         wishlistCount={wishlistCount}
         settings={settings}

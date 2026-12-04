@@ -14,13 +14,15 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "migrate": "tsx server/migrate.ts",
-    "test": "tsx --test server/promotions.test.ts server/ticker.test.ts"
+    "test": "tsx --test server/promotions.test.ts server/ticker.test.ts server/adminAuth.test.ts"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",
     "@tailwindcss/vite": "^4.3.3",
+    "@types/bcryptjs": "^2.4.6",
     "@types/d3": "^7.4.3",
     "@vitejs/plugin-react": "^6.1.1",
+    "bcryptjs": "^3.0.3",
     "d3": "^7.9.2",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",

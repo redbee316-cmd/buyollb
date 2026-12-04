@@ -4,6 +4,7 @@ import {
 } from '../shared/promotions.ts';
 import { DEFAULT_TICKER_SETTINGS } from '../shared/ticker.ts';
 import type {
+  AdminAuditEntry,
   CampaignSettings,
   GiftCatalogItem,
   OrderRecord,
@@ -18,6 +19,7 @@ export interface MigratableServerDb {
   orders?: OrderRecord[];
   tickerItems?: TickerItem[];
   tickerSettings?: TickerSettings;
+  adminAuditLog?: AdminAuditEntry[];
   migrationsApplied?: string[];
 }
 
@@ -26,6 +28,7 @@ export const ADDITIVE_MIGRATION_IDS = [
   '2026_12_03_02_add_gift_catalog',
   '2026_12_03_03_add_orders_ledger',
   '2026_12_03_04_add_promotions_ticker',
+  '2026_12_04_01_add_admin_security_audit_log',
 ] as const;
 
 /**
@@ -73,6 +76,13 @@ export function applyAdditiveMigrations<T extends MigratableServerDb>(
     appliedNow.push(ADDITIVE_MIGRATION_IDS[3]);
   }
   applied.add(ADDITIVE_MIGRATION_IDS[3]);
+
+  // Migration 5: Admin security audit log for owner login, failures, lockouts, and password changes
+  if (!Array.isArray(db.adminAuditLog)) {
+    db.adminAuditLog = [];
+    appliedNow.push(ADDITIVE_MIGRATION_IDS[4]);
+  }
+  applied.add(ADDITIVE_MIGRATION_IDS[4]);
 
   db.migrationsApplied = Array.from(applied);
   return { db, appliedNow };

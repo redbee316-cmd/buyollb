@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import type {
@@ -32,6 +33,19 @@ import {
   validateTickerSettings,
 } from './shared/ticker.ts';
 import {
+  ADMIN_IDLE_TIMEOUT_MS,
+  ADMIN_MIN_PASSWORD_LENGTH,
+  AdminLockoutTracker,
+  hashAdminPasswordBcrypt,
+  isValidEmailAddress,
+  isVerifiedOwnerSession,
+  normalizeEmail,
+  recordAdminSecurityAudit,
+  resolveAdminOwnerEmail,
+  seedInitialAdminPasswordIfMissing,
+  verifyAdminPasswordConstantTime,
+} from './server/adminAuth.ts';
+import {
   AUTH_MAX_USERNAME,
   AUTH_MIN_PASSWORD,
   AUTH_MIN_USERNAME,
@@ -48,13 +62,13 @@ import {
   buildPublicShopState,
   buildGroupsList,
   canViewProductInsights,
-  canonicalPassword,
   checkUsernameAvailability,
   creditMemberDays,
   deleteAllUserSessions,
   deleteSessionRecord,
   enforceProductGroups,
   ensureDirs,
+  findUserById,
   findUserByMemberName,
   findUserByMerchantName,
   generateMemberCode,
@@ -93,6 +107,8 @@ interface SessionPayload {
   userId: string;
   role: Role;
   name: string;
+  email?: string;
+  emailVerified?: boolean;
   merchantName?: string;
   lenderId?: number;
   exp: number;
@@ -112,13 +128,17 @@ if (!ENV_SESSION_SECRET && process.env.NODE_ENV === 'production') {
   );
 }
 const SESSION_SECRET = ENV_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const adminLockoutTracker = new AdminLockoutTracker();
 
-function signToken(payload: Omit<SessionPayload, 'jti' | 'exp'>): string {
+function signToken(
+  payload: Omit<SessionPayload, 'jti' | 'exp'>,
+  ttlMs = SESSION_TTL_MS
+): string {
   const now = Date.now();
   const full: SessionPayload = {
     ...payload,
     jti: crypto.randomUUID(),
-    exp: now + SESSION_TTL_MS,
+    exp: now + ttlMs,
   };
   const body = Buffer.from(JSON.stringify(full)).toString('base64url');
   const sig = crypto
@@ -128,6 +148,8 @@ function signToken(payload: Omit<SessionPayload, 'jti' | 'exp'>): string {
   saveSessionRecord({
     ...full,
     createdAt: now,
+    adminVerifiedAt: payload.role === 'admin' ? now : undefined,
+    lastActivityAt: now,
   });
   return `${body}.${sig}`;
 }
@@ -146,12 +168,41 @@ function verifyToken(token: string): SessionPayload | null {
   if (!crypto.timingSafeEqual(sigBuf, expBuf)) return null;
 
   try {
+    const now = Date.now();
     const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as SessionPayload;
-    if (!parsed.exp || parsed.exp < Date.now()) return null;
+    if (!parsed.exp || parsed.exp < now) return null;
     const db = getDb();
     if (db.revokedTokens.includes(parsed.jti)) return null;
     const stored = getSessionRecord(parsed.jti);
     if (!stored || stored.userId !== parsed.userId || stored.role !== parsed.role) return null;
+
+    if (parsed.role === 'admin') {
+      const userRecord = findUserById(parsed.userId);
+      const idleSince = stored.lastActivityAt ?? stored.createdAt;
+      if (
+        !isVerifiedOwnerSession(parsed, userRecord) ||
+        now - idleSince > ADMIN_IDLE_TIMEOUT_MS
+      ) {
+        deleteSessionRecord(parsed.jti);
+        recordAdminSecurityAudit(db, {
+          event: 'ADMIN_STALE_SESSION_INVALIDATED',
+          email: parsed.email,
+          userId: parsed.userId,
+          detail:
+            now - idleSince > ADMIN_IDLE_TIMEOUT_MS
+              ? 'Admin session expired due to idle timeout'
+              : 'Admin session failed owner verification',
+        });
+        saveDb();
+        return null;
+      }
+      if (now - idleSince > 30_000) {
+        stored.lastActivityAt = now;
+        stored.exp = now + ADMIN_IDLE_TIMEOUT_MS;
+        saveDb();
+      }
+    }
+
     return parsed;
   } catch {
     return null;
@@ -232,8 +283,13 @@ function isHttpsRequest(req: Request): boolean {
   return Boolean(req.secure || proto === 'https' || process.env.NODE_ENV === 'production');
 }
 
-function setSessionCookie(req: Request, res: Response, token: string) {
-  const maxAgeSec = Math.floor(SESSION_TTL_MS / 1000);
+function setSessionCookie(
+  req: Request,
+  res: Response,
+  token: string,
+  ttlMs = SESSION_TTL_MS
+) {
+  const maxAgeSec = Math.max(60, Math.floor(ttlMs / 1000));
   const secure = isHttpsRequest(req);
   const attrs = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
@@ -312,6 +368,10 @@ function isOriginAllowed(req: Request, origin: string): boolean {
   return buildAllowedOrigins(req).has(cleanOrigin);
 }
 
+function sendNotFound(res: Response) {
+  res.status(404).json({ error: 'Not found' });
+}
+
 function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
   const auth = req.headers.authorization || '';
   const bearerToken = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
@@ -335,6 +395,7 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
 
   const payload = verifyToken(token);
   if (!payload) {
+    if (cookieToken) clearSessionCookie(req, res);
     res.status(401).json({ error: 'Invalid or expired session' });
     return;
   }
@@ -348,8 +409,75 @@ function requireRole(...roles: Role[]) {
       res.status(403).json({ error: 'Forbidden for your role' });
       return;
     }
+    if (
+      req.session.role === 'admin' &&
+      !isVerifiedOwnerSession(req.session, findUserById(req.session.userId))
+    ) {
+      deleteSessionRecord(req.session.jti);
+      clearSessionCookie(req, res);
+      sendNotFound(res);
+      return;
+    }
     next();
   };
+}
+
+/**
+ * Single-owner protection middleware for every admin route.
+ * Any unauthenticated caller, non-owner user, unverified email, or stale/idle admin session
+ * receives a standard HTTP 404 identical to any non-existent route.
+ */
+function requireOwnerAdmin(req: AuthedRequest, res: Response, next: NextFunction) {
+  const auth = req.headers.authorization || '';
+  const bearerToken = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  const cookieToken = !bearerToken ? parseSessionCookie(req) : null;
+  const token = bearerToken || cookieToken || '';
+
+  if (!token) {
+    sendNotFound(res);
+    return;
+  }
+
+  if (!bearerToken && cookieToken && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+    const hasCustomHeader = req.headers['x-requested-with'] === 'Buyoll-Client';
+    if (!hasCustomHeader && (!origin || !isOriginAllowed(req, origin))) {
+      sendNotFound(res);
+      return;
+    }
+  }
+
+  const payload = verifyToken(token);
+  const userRecord = payload ? findUserById(payload.userId) : undefined;
+
+  if (
+    !payload ||
+    payload.role !== 'admin' ||
+    !isVerifiedOwnerSession(payload, userRecord)
+  ) {
+    if (payload?.role === 'admin') {
+      deleteSessionRecord(payload.jti);
+    }
+    if (cookieToken) {
+      clearSessionCookie(req, res);
+    }
+    if (payload) {
+      const db = getDb();
+      recordAdminSecurityAudit(db, {
+        event: 'ADMIN_ACCESS_DENIED',
+        email: payload.email || userRecord?.email,
+        userId: payload.userId,
+        ip: getClientIp(req),
+        detail: `${req.method} ${req.path}`,
+      });
+      saveDb();
+    }
+    sendNotFound(res);
+    return;
+  }
+
+  req.session = payload;
+  next();
 }
 
 function getOptionalSession(req: Request): SessionPayload | undefined {
@@ -358,12 +486,6 @@ function getOptionalSession(req: Request): SessionPayload | undefined {
   const token = bearerToken || parseSessionCookie(req) || '';
   if (!token) return undefined;
   return verifyToken(token) || undefined;
-}
-
-function verifyEnvAdminPasscode(submitted: string, envPasscode: string): boolean {
-  const a = crypto.createHash('sha256').update(submitted).digest();
-  const b = crypto.createHash('sha256').update(envPasscode).digest();
-  return crypto.timingSafeEqual(a, b);
 }
 
 type AuthFieldErrors = Partial<Record<'username' | 'password' | 'repeatPassword', string>>;
@@ -455,9 +577,10 @@ const signupIdempotencyCache = new Map<
 >();
 
 
-async function startServer() {
+export async function createBuyollApp(options?: { attachFrontend?: boolean }) {
   ensureDirs();
-  getDb();
+  const startupDb = getDb();
+  seedInitialAdminPasswordIfMissing(startupDb, saveDb);
 
   const app = express();
   app.disable('x-powered-by');
@@ -510,8 +633,8 @@ async function startServer() {
       minUsernameLength: AUTH_MIN_USERNAME,
       maxUsernameLength: AUTH_MAX_USERNAME,
       minPasswordLength: AUTH_MIN_PASSWORD,
-      usernamePattern: '^[a-zA-Z0-9._-]+$',
-      usernameRuleText: 'Letters, numbers, and . _ - only (at least 3 characters)',
+      usernamePattern: '^(?:[a-zA-Z0-9._-]{3,40}|[^\\s@]+@[^\\s@]+\\.[^\\s@]+)$',
+      usernameRuleText: 'Email address or letters, numbers, and . _ - (min 3 characters)',
       enableDemoFill: process.env.ENABLE_DEMO_FILL !== 'false',
     });
   });
@@ -535,163 +658,134 @@ async function startServer() {
     res.json(result);
   });
 
-  app.get('/api/auth/admin-status', (_req, res) => {
-    const db = getDb();
-    const hasEnv = Boolean(process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0);
-    res.json({
-      configured: hasEnv || Boolean(db.adminCredential),
-    });
-  });
+  // Single-owner Admin password unlock step: requires existing verified owner session;
+  // anyone else receives standard HTTP 404 as if this endpoint does not exist.
+  app.post('/api/auth/admin-login', (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const cookieToken = !bearerToken ? parseSessionCookie(req) : null;
 
-  app.post('/api/auth/admin-claim', (req, res) => {
-    const ip = getClientIp(req);
-    const retryAfter = checkRateLimit(`auth-post:${ip}`, 20, 60 * 1000);
-    if (retryAfter > 0) {
-      authError(res, 429, 'RATE_LIMITED', 'Too many requests. Please wait a moment.', undefined, retryAfter);
-      return;
-    }
-    const db = getDb();
-    const hasEnv = Boolean(process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0);
-    if (hasEnv || db.adminCredential) {
-      authError(res, 403, 'ADMIN_CONFIGURED', 'Admin password is already configured.');
-      return;
-    }
-    const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
-    if (password.length < AUTH_MIN_PASSWORD) {
-      authError(res, 400, 'VALIDATION_ERROR', `Choose an admin password (at least ${AUTH_MIN_PASSWORD} characters).`, {
-        password: `Enter at least ${AUTH_MIN_PASSWORD} characters.`,
-      });
-      return;
-    }
-    const canonPass = canonicalPassword(password);
-    for (const u of getAllUsersAcrossDatabases()) {
-      if (
-        verifyPassword(password, u.salt, u.passwordHash) ||
-        verifyPassword(canonPass, u.salt, u.canonicalPasswordHash)
-      ) {
-        authError(
-          res,
-          409,
-          'PASSWORD_IN_USE',
-          'This password matches an existing user password. Choose a unique admin password.',
-          { password: 'Choose a unique admin password.' }
-        );
+    if (!bearerToken && cookieToken) {
+      const origin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+      const hasCustomHeader = req.headers['x-requested-with'] === 'Buyoll-Client';
+      if (!hasCustomHeader && (!origin || !isOriginAllowed(req, origin))) {
+        sendNotFound(res);
         return;
       }
     }
-    const hashed = hashPassword(password);
-    db.adminCredential = { salt: hashed.salt, hash: hashed.hash, canonicalHash: hashed.canonicalHash };
-    recordAuthAudit(db, {
-      event: 'SIGNUP',
-      role: 'admin',
-      identifier: 'admin',
-      userId: 'usr-admin',
-      ip,
-      detail: 'Initial admin credential claimed',
-    });
-    saveDb();
 
-    const sessionInfo = { userId: 'usr-admin', role: 'admin' as Role, name: 'Admin' };
-    const token = signToken(sessionInfo);
-    setSessionCookie(req, res, token);
-    res.json({ token, state: buildClientState(db, sessionInfo) });
-  });
-
-  app.post('/api/auth/admin-login', (req, res) => {
-    const ip = getClientIp(req);
-    const retryAfter = checkRateLimit(`auth-post:${ip}`, 25, 60 * 1000);
-    if (retryAfter > 0) {
-      authError(res, 429, 'RATE_LIMITED', 'Too many sign-in attempts. Please wait a moment.', undefined, retryAfter);
+    const baseSession = getOptionalSession(req);
+    const userRecord = baseSession ? findUserById(baseSession.userId) : undefined;
+    if (!baseSession || !isVerifiedOwnerSession(baseSession, userRecord)) {
+      if (baseSession?.role === 'admin') {
+        deleteSessionRecord(baseSession.jti);
+      }
+      if (cookieToken) {
+        clearSessionCookie(req, res);
+      }
+      if (baseSession) {
+        const db = getDb();
+        recordAdminSecurityAudit(db, {
+          event: 'ADMIN_ACCESS_DENIED',
+          email: baseSession.email || userRecord?.email,
+          userId: baseSession.userId,
+          ip: getClientIp(req),
+          detail: 'Non-owner attempted admin elevation',
+        });
+        saveDb();
+      }
+      sendNotFound(res);
       return;
     }
-    const lockKey = `admin:${ip}`;
-    const lockRemaining = getLockoutRemainingSec(lockKey);
+
+    const ownerEmail = resolveAdminOwnerEmail();
+    if (!ownerEmail) {
+      sendNotFound(res);
+      return;
+    }
+
+    const ip = getClientIp(req);
+    const retryAfter = checkRateLimit(`auth-admin:${ip}`, 25, 60 * 1000);
+    if (retryAfter > 0) {
+      authError(
+        res,
+        429,
+        'RATE_LIMITED',
+        'Too many verification attempts. Please wait a moment.',
+        undefined,
+        retryAfter
+      );
+      return;
+    }
+
+    const db = getDb();
+    const lockRemaining = adminLockoutTracker.getLockRemainingSec(ownerEmail, ip);
     if (lockRemaining > 0) {
+      recordAdminSecurityAudit(db, {
+        event: 'ADMIN_LOGIN_LOCKOUT',
+        email: ownerEmail,
+        userId: baseSession.userId,
+        ip,
+        detail: `Locked for ${Math.ceil(lockRemaining / 60)}m`,
+      });
+      saveDb();
       authError(
         res,
         429,
         'ACCOUNT_LOCKED',
-        `Too many failed admin attempts. Try again in ${Math.ceil(lockRemaining / 60)} minute(s).`,
+        `Too many failed attempts. Try again in ${Math.ceil(lockRemaining / 60)} minute(s).`,
         undefined,
         lockRemaining
       );
       return;
     }
 
-    const db = getDb();
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    const envPass = process.env.ADMIN_PASSCODE?.trim();
-
-    if (envPass) {
-      if (!verifyEnvAdminPasscode(password, envPass)) {
-        const fail = recordFailedLoginAttempt(lockKey);
-        recordAuthAudit(db, {
-          event: fail.lockedNow ? 'LOGIN_LOCKOUT' : 'LOGIN_FAILURE',
-          role: 'admin',
-          identifier: 'admin',
-          ip,
-        });
-        saveDb();
-        if (fail.lockedNow) {
-          authError(
-            res,
-            429,
-            'ACCOUNT_LOCKED',
-            'Too many failed attempts. Please wait 5 minutes before trying again.',
-            undefined,
-            fail.retryAfterSec
-          );
-          return;
-        }
-        authError(res, 401, 'INVALID_CREDENTIALS', 'Invalid admin password.', {
-          password: 'Invalid admin password.',
-        });
+    if (!db.adminCredential || !verifyAdminPasswordConstantTime(password, db.adminCredential, verifyPassword)) {
+      const fail = adminLockoutTracker.recordFailure(ownerEmail, ip);
+      recordAdminSecurityAudit(db, {
+        event: fail.lockedNow ? 'ADMIN_LOGIN_LOCKOUT' : 'ADMIN_LOGIN_FAILURE',
+        email: ownerEmail,
+        userId: baseSession.userId,
+        ip,
+        detail: !db.adminCredential ? 'Initial admin password not yet set' : `Attempt #${fail.count}`,
+      });
+      saveDb();
+      if (fail.lockedNow) {
+        authError(
+          res,
+          429,
+          'ACCOUNT_LOCKED',
+          'Too many failed attempts. Please wait 15 minutes before trying again.',
+          undefined,
+          fail.retryAfterSec
+        );
         return;
       }
-    } else if (db.adminCredential) {
-      if (!verifyPassword(password, db.adminCredential.salt, db.adminCredential.hash)) {
-        const fail = recordFailedLoginAttempt(lockKey);
-        recordAuthAudit(db, {
-          event: fail.lockedNow ? 'LOGIN_LOCKOUT' : 'LOGIN_FAILURE',
-          role: 'admin',
-          identifier: 'admin',
-          ip,
-        });
-        saveDb();
-        if (fail.lockedNow) {
-          authError(
-            res,
-            429,
-            'ACCOUNT_LOCKED',
-            'Too many failed attempts. Please wait 5 minutes before trying again.',
-            undefined,
-            fail.retryAfterSec
-          );
-          return;
-        }
-        authError(res, 401, 'INVALID_CREDENTIALS', 'Invalid admin password.', {
-          password: 'Invalid admin password.',
-        });
-        return;
-      }
-    } else {
-      authError(res, 400, 'ADMIN_NOT_SET', 'Admin password has not been set yet.');
+      authError(res, 401, 'INVALID_CREDENTIALS', 'Invalid admin password.', {
+        password: 'Invalid admin password.',
+      });
       return;
     }
 
-    clearFailedLoginAttempts(lockKey);
-    recordAuthAudit(db, {
-      event: 'LOGIN_SUCCESS',
-      role: 'admin',
-      identifier: 'admin',
-      userId: 'usr-admin',
+    adminLockoutTracker.clear(ownerEmail, ip);
+    recordAdminSecurityAudit(db, {
+      event: 'ADMIN_LOGIN_SUCCESS',
+      email: ownerEmail,
+      userId: baseSession.userId,
       ip,
     });
     saveDb();
 
-    const sessionInfo = { userId: 'usr-admin', role: 'admin' as Role, name: 'Admin' };
-    const token = signToken(sessionInfo);
-    setSessionCookie(req, res, token);
+    const sessionInfo = {
+      userId: baseSession.userId,
+      role: 'admin' as Role,
+      name: 'Admin',
+      email: ownerEmail,
+      emailVerified: true,
+    };
+    const token = signToken(sessionInfo, ADMIN_IDLE_TIMEOUT_MS);
+    setSessionCookie(req, res, token, ADMIN_IDLE_TIMEOUT_MS);
     res.json({ token, state: buildClientState(db, sessionInfo) });
   });
 
@@ -754,6 +848,7 @@ async function startServer() {
       (u) =>
         u.username.toLowerCase() === idLower ||
         u.name.toLowerCase() === idLower ||
+        (u.email && normalizeEmail(u.email) === idLower) ||
         (u.phone && u.phone === identifier)
     );
 
@@ -801,6 +896,8 @@ async function startServer() {
       userId: user.id,
       role: user.role,
       name: user.name,
+      email: user.email,
+      emailVerified: user.emailVerified,
       merchantName: user.merchantName,
       lenderId: user.lenderId,
     };
@@ -860,6 +957,8 @@ async function startServer() {
             userId: existingUser.id,
             role: existingUser.role,
             name: existingUser.name,
+            email: existingUser.email,
+            emailVerified: existingUser.emailVerified,
             merchantName: existingUser.merchantName,
             lenderId: existingUser.lenderId,
           };
@@ -913,11 +1012,14 @@ async function startServer() {
         ? Math.max(3, ...roleDb.users.map((u) => u.lenderId || 3)) + 1
         : undefined;
     const rawPhone = typeof req.body?.phone === 'string' ? req.body.phone.trim() : '';
+    const hasEmailUsername = isValidEmailAddress(username);
 
     const newUser = {
       id,
       username,
       name: username,
+      email: hasEmailUsername ? normalizeEmail(username) : undefined,
+      emailVerified: hasEmailUsername ? true : undefined,
       phone: rawPhone || undefined,
       role,
       memberCode: role === 'member' ? generateMemberCode(roleDb) : undefined,
@@ -962,6 +1064,8 @@ async function startServer() {
       userId: newUser.id,
       role: newUser.role,
       name: newUser.name,
+      email: newUser.email,
+      emailVerified: newUser.emailVerified,
       merchantName: newUser.merchantName,
       lenderId: newUser.lenderId,
     };
@@ -992,7 +1096,10 @@ async function startServer() {
     const roleDb = getRoleDb(role);
     const idLower = identifier.toLowerCase();
     const user = roleDb.users.find(
-      (u) => u.username.toLowerCase() === idLower || u.name.toLowerCase() === idLower
+      (u) =>
+        u.username.toLowerCase() === idLower ||
+        u.name.toLowerCase() === idLower ||
+        (u.email && normalizeEmail(u.email) === idLower)
     );
     if (!user) {
       authError(
@@ -1118,6 +1225,16 @@ async function startServer() {
       } else {
         if (bearerSession) deleteSessionRecord(bearerSession.jti);
         if (cookieSession) deleteSessionRecord(cookieSession.jti);
+      }
+
+      if (primarySession.role === 'admin') {
+        recordAdminSecurityAudit(db, {
+          event: 'ADMIN_LOGOUT',
+          email: primarySession.email,
+          userId: primarySession.userId,
+          ip: getClientIp(req),
+          detail: revokedAll ? 'Logged out all devices' : 'Signed out',
+        });
       }
 
       recordAuthAudit(db, {
@@ -2993,8 +3110,7 @@ async function startServer() {
 
   app.post(
     '/api/deposits/:id/decide',
-    requireAuth,
-    requireRole('admin'),
+    requireOwnerAdmin,
     (req: AuthedRequest, res) => {
       const db = getDb();
       const id = Number(req.params.id);
@@ -3720,8 +3836,7 @@ async function startServer() {
 
   app.post(
     '/api/admin/products/:id/toggle-hide',
-    requireAuth,
-    requireRole('admin'),
+    requireOwnerAdmin,
     (req: AuthedRequest, res) => {
       const db = getDb();
       const pid = Number(req.params.id);
@@ -3735,8 +3850,7 @@ async function startServer() {
 
   app.post(
     '/api/admin/products/:id/toggle-feature',
-    requireAuth,
-    requireRole('admin'),
+    requireOwnerAdmin,
     (req: AuthedRequest, res) => {
       const db = getDb();
       const pid = Number(req.params.id);
@@ -3773,8 +3887,7 @@ async function startServer() {
 
   app.post(
     '/api/admin/products/:id/toggle-promote',
-    requireAuth,
-    requireRole('admin'),
+    requireOwnerAdmin,
     (req: AuthedRequest, res) => {
       const db = getDb();
       const pid = Number(req.params.id);
@@ -3812,8 +3925,7 @@ async function startServer() {
 
   app.delete(
     '/api/admin/products/:id',
-    requireAuth,
-    requireRole('admin'),
+    requireOwnerAdmin,
     (req: AuthedRequest, res) => {
       const db = getDb();
       const pid = Number(req.params.id);
@@ -3830,8 +3942,7 @@ async function startServer() {
 
   app.post(
     '/api/admin/merchants/toggle-suspend',
-    requireAuth,
-    requireRole('admin'),
+    requireOwnerAdmin,
     (req: AuthedRequest, res) => {
       const db = getDb();
       const merchant = typeof req.body?.merchant === 'string' ? req.body.merchant : '';
@@ -3851,8 +3962,7 @@ async function startServer() {
 
   app.post(
     '/api/admin/plan/toggle',
-    requireAuth,
-    requireRole('admin'),
+    requireOwnerAdmin,
     (req: AuthedRequest, res) => {
       const db = getDb();
       const merchantTarget = typeof req.body?.merchant === 'string' ? req.body.merchant.trim() : '';
@@ -3895,8 +4005,7 @@ async function startServer() {
 
   app.put(
     '/api/admin/settings',
-    requireAuth,
-    requireRole('admin'),
+    requireOwnerAdmin,
     (req: AuthedRequest, res) => {
       const db = getDb();
       const till = typeof req.body?.till === 'string' ? req.body.till.trim() : '';
@@ -3911,8 +4020,7 @@ async function startServer() {
   // Annually reusable campaign date configuration (Black Friday & Cyber Monday) + Gift Catalog
   app.put(
     '/api/admin/campaigns',
-    requireAuth,
-    requireRole('admin'),
+    requireOwnerAdmin,
     (req: AuthedRequest, res) => {
       const db = getDb();
       const current = db.campaignSettings || DEFAULT_CAMPAIGN_SETTINGS;
@@ -3992,8 +4100,7 @@ async function startServer() {
 
   app.get(
     '/api/admin/ticker',
-    requireAuth,
-    requireRole('admin'),
+    requireOwnerAdmin,
     (req: AuthedRequest, res) => {
       const db = getDb();
       res.json({
@@ -4007,8 +4114,7 @@ async function startServer() {
 
   app.put(
     '/api/admin/ticker/settings',
-    requireAuth,
-    requireRole('admin'),
+    requireOwnerAdmin,
     (req: AuthedRequest, res) => {
       const db = getDb();
       const validated = validateTickerSettings(req.body);
@@ -4029,8 +4135,7 @@ async function startServer() {
 
   app.post(
     '/api/admin/ticker/items',
-    requireAuth,
-    requireRole('admin'),
+    requireOwnerAdmin,
     (req: AuthedRequest, res) => {
       const db = getDb();
       db.tickerItems = db.tickerItems || [];
@@ -4062,8 +4167,7 @@ async function startServer() {
 
   app.put(
     '/api/admin/ticker/items/:id',
-    requireAuth,
-    requireRole('admin'),
+    requireOwnerAdmin,
     (req: AuthedRequest, res) => {
       const db = getDb();
       db.tickerItems = db.tickerItems || [];
@@ -4102,8 +4206,7 @@ async function startServer() {
 
   app.delete(
     '/api/admin/ticker/items/:id',
-    requireAuth,
-    requireRole('admin'),
+    requireOwnerAdmin,
     (req: AuthedRequest, res) => {
       const db = getDb();
       db.tickerItems = db.tickerItems || [];
@@ -4128,8 +4231,7 @@ async function startServer() {
 
   app.post(
     '/api/admin/ticker/reorder',
-    requireAuth,
-    requireRole('admin'),
+    requireOwnerAdmin,
     (req: AuthedRequest, res) => {
       const db = getDb();
       db.tickerItems = db.tickerItems || [];
@@ -4159,11 +4261,100 @@ async function startServer() {
     }
   );
 
+  app.post('/api/admin/change-password', requireOwnerAdmin, (req: AuthedRequest, res) => {
+    const db = getDb();
+    const session = req.session!;
+    const currentPassword =
+      typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+    const newPassword =
+      typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+    const repeatPassword =
+      typeof req.body?.repeatPassword === 'string' ? req.body.repeatPassword : '';
+
+    if (!currentPassword) {
+      res.status(400).json({ error: 'Enter your current admin password.' });
+      return;
+    }
+
+    if (
+      !db.adminCredential ||
+      !verifyAdminPasswordConstantTime(currentPassword, db.adminCredential, verifyPassword)
+    ) {
+      recordAdminSecurityAudit(db, {
+        event: 'ADMIN_LOGIN_FAILURE',
+        email: session.email,
+        userId: session.userId,
+        ip: getClientIp(req),
+        detail: 'Current admin password check failed during password change',
+      });
+      saveDb();
+      res.status(401).json({ error: 'Current admin password is incorrect.' });
+      return;
+    }
+
+    if (newPassword.length < ADMIN_MIN_PASSWORD_LENGTH) {
+      res.status(400).json({
+        error: `New admin password must be at least ${ADMIN_MIN_PASSWORD_LENGTH} characters.`,
+      });
+      return;
+    }
+
+    if (newPassword !== repeatPassword) {
+      res.status(400).json({ error: 'New passwords do not match.' });
+      return;
+    }
+
+    if (newPassword === currentPassword) {
+      res.status(400).json({ error: 'Choose a new admin password different from the current one.' });
+      return;
+    }
+
+    if (
+      session.email &&
+      newPassword.trim().toLowerCase() === session.email.trim().toLowerCase()
+    ) {
+      res.status(400).json({ error: 'Admin password cannot match your email address.' });
+      return;
+    }
+
+    const uniquenessConflict = validateUniqueCredentials('__admin_pw_check__', newPassword);
+    if (uniquenessConflict && uniquenessConflict.field === 'password') {
+      res.status(400).json({ error: uniquenessConflict.message });
+      return;
+    }
+
+    db.adminCredential = {
+      bcryptHash: hashAdminPasswordBcrypt(newPassword),
+      updatedAt: new Date().toISOString(),
+      source: 'changed',
+    };
+
+    recordAdminSecurityAudit(db, {
+      event: 'ADMIN_PASSWORD_CHANGED',
+      email: session.email,
+      userId: session.userId,
+      ip: getClientIp(req),
+      detail: 'Owner changed admin password',
+    });
+
+    saveDb();
+    res.json({ ok: true, state: buildClientState(db, session) });
+  });
+
+  app.get('/api/admin/audit-log', requireOwnerAdmin, (_req: AuthedRequest, res) => {
+    const db = getDb();
+    res.json({ auditLog: db.adminAuditLog || [] });
+  });
+
   app.post('/api/demo/reset', requireAuth, (req: AuthedRequest, res) => {
     const db = resetDemoDb(true);
     invalidateTickerCache();
     broadcastRealtimeUpdate('ticker_updated');
     res.json({ state: buildClientState(db, req.session!) });
+  });
+
+  app.use('/api', (_req, res) => {
+    sendNotFound(res);
   });
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
@@ -4180,29 +4371,41 @@ async function startServer() {
   // ---------- VITE DEV / PROD STATIC SERVING ----------
 
   const httpServer = http.createServer(app);
+  const attachFrontend = options?.attachFrontend !== false;
 
-  if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: {
-        middlewareMode: true,
-        ws: { server: httpServer },
-        hmr: process.env.DISABLE_HMR === 'true' ? false : {},
-      },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.resolve(distDir, 'index.html'));
-    });
+  if (attachFrontend) {
+    if (process.env.NODE_ENV !== 'production') {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: {
+          middlewareMode: true,
+          ws: { server: httpServer },
+          hmr: process.env.DISABLE_HMR === 'true' ? false : {},
+        },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distDir = path.resolve(process.cwd(), 'dist');
+      app.use(express.static(distDir));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.resolve(distDir, 'index.html'));
+      });
+    }
   }
 
+  return { app, httpServer };
+}
+
+async function startServer() {
+  const { httpServer } = await createBuyollApp({ attachFrontend: true });
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Buyoll server running on http://0.0.0.0:${PORT}`);
   });
 }
 
-startServer();
+const entryFile = process.argv[1] ? path.resolve(process.argv[1]) : '';
+const currentFile = fileURLToPath(import.meta.url);
+if (entryFile === currentFile) {
+  void startServer();
+}

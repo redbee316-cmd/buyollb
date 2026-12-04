@@ -1,4 +1,5 @@
 import type {
+  AdminAuditEntry,
   AiInquiry,
   AppState,
   CampaignSettings,
@@ -80,7 +81,6 @@ function canRetryTransientRequest(url: string, method: string, headers: Record<s
     url === '/api/auth/login' ||
     url === '/api/auth/logout' ||
     url === '/api/auth/admin-login' ||
-    url === '/api/auth/admin-claim' ||
     url === '/api/auth/forgot-password/verify'
   );
 }
@@ -251,17 +251,6 @@ export const api = {
     apiFetch<{ available: boolean; reason?: string }>(
       `/api/auth/check-username?username=${encodeURIComponent(username)}&role=${encodeURIComponent(role)}`
     ),
-
-  adminStatus: () => apiFetch<{ configured: boolean }>('/api/auth/admin-status'),
-
-  adminClaim: async (password: string) => {
-    const res = await apiFetch<{ token: string; state: AppState }>('/api/auth/admin-claim', {
-      method: 'POST',
-      body: JSON.stringify({ password }),
-    });
-    setAuthToken(res.token);
-    return res.state;
-  },
 
   adminLogin: async (password: string) => {
     const res = await apiFetch<{ token: string; state: AppState }>('/api/auth/admin-login', {
@@ -733,6 +722,14 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ orderedIds }),
     }).then((r) => r.state),
+
+  adminChangePassword: (currentPassword: string, newPassword: string, repeatPassword: string) =>
+    apiFetch<{ ok: boolean; state: AppState }>('/api/admin/change-password', {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword, newPassword, repeatPassword }),
+    }),
+
+  adminAuditLog: () => apiFetch<{ auditLog: AdminAuditEntry[] }>('/api/admin/audit-log'),
 
   getProductAiHistory: (pid: number) =>
     apiFetch<{ history: AiInquiry[]; canViewInsights: boolean }>(

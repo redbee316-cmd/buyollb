@@ -1587,7 +1587,7 @@ export const MemberView: React.FC<MemberViewProps> = ({
         <div className="card">
           <h3>Private Dashboards (Sign Up &amp; Login)</h3>
           <p className="mu" style={{ margin: '4px 0 10px' }}>
-            Merchant, Lender, and Admin dashboards are private — create a unique username and password or log in.
+            Merchant and Lender dashboards are private — create a unique username and password or log in.
           </p>
           <div className="row" style={{ flexWrap: 'wrap' }}>
             <button type="button" className="btn o sm" onClick={() => onRequireAuth('merchant-register')}>
@@ -1601,9 +1601,6 @@ export const MemberView: React.FC<MemberViewProps> = ({
             </button>
             <button type="button" className="btn o sm" onClick={() => onRequireAuth('lender')}>
               Lender Login
-            </button>
-            <button type="button" className="btn o sm" onClick={() => onRequireAuth('admin')}>
-              Admin Login
             </button>
           </div>
         </div>
@@ -1720,6 +1717,7 @@ export const MemberView: React.FC<MemberViewProps> = ({
       <ProfileView
         name={state.name}
         role="member"
+        isAdminOwner={state.isAdminOwner}
         walletBalance={state.wallet}
         wishlistCount={wishlistIds.length}
         settings={settings}

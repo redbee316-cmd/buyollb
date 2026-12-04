@@ -25,6 +25,7 @@ export type AuthModalMode =
 
 interface LoginViewProps {
   initialMode?: AuthModalMode;
+  isAdminOwner?: boolean;
   onAuthenticated: (state: AppState) => void;
   onToast: (msg: string) => void;
   onClose?: () => void;
@@ -69,10 +70,10 @@ const ROLE_META: Record<
 
 const DEFAULT_AUTH_CONFIG: AuthConfig = {
   minUsernameLength: 3,
-  maxUsernameLength: 40,
+  maxUsernameLength: 80,
   minPasswordLength: 4,
-  usernamePattern: '^[a-zA-Z0-9._-]+$',
-  usernameRuleText: 'Choose something unique. Letters, numbers and . _ - only',
+  usernamePattern: '^(?:[a-zA-Z0-9._-]{3,40}|[^\\s@]+@[^\\s@]+\\.[^\\s@]+)$',
+  usernameRuleText: 'Email address or letters, numbers, and . _ - (min 3 characters)',
   enableDemoFill: true,
 };
 
@@ -112,6 +113,7 @@ function getFocusableElements(container: HTMLElement | null): HTMLElement[] {
 
 export const LoginView: React.FC<LoginViewProps> = ({
   initialMode = 'member-register',
+  isAdminOwner = false,
   onAuthenticated,
   onToast,
   onClose,
@@ -176,8 +178,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
   const [resetRepeatPassword, setResetRepeatPassword] = useState('');
   const [resetCompleted, setResetCompleted] = useState(false);
 
-  // Admin modal state
-  const [adminView, setAdminView] = useState<null | 'adminLogin' | 'adminClaim'>(null);
+  // Admin modal state (available only to the verified platform owner)
+  const [adminView, setAdminView] = useState(false);
   const [adminPass, setAdminPass] = useState('');
 
   // Submission & idempotency
@@ -226,25 +228,6 @@ export const LoginView: React.FC<LoginViewProps> = ({
     setBannerError(null);
   }, []);
 
-  const openAdminPrompt = useCallback(async () => {
-    setBusy(true);
-    clearErrors();
-    try {
-      const { configured } = await api.adminStatus();
-      setAdminPass('');
-      setAdminView(configured ? 'adminLogin' : 'adminClaim');
-      window.setTimeout(() => adminPasswordInputRef.current?.focus(), 30);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Could not check admin status.';
-      setBannerError({
-        message,
-        canRetry: err instanceof ApiError && Boolean(err.isNetworkError),
-      });
-    } finally {
-      setBusy(false);
-    }
-  }, [clearErrors]);
-
   // Sync mode when modal opens or initialMode changes
   useEffect(() => {
     setUsername('');
@@ -263,30 +246,32 @@ export const LoginView: React.FC<LoginViewProps> = ({
     setUsernameStatus({ state: 'idle' });
     signupIdemKeyRef.current = null;
 
-    if (initialMode === 'admin') {
-      void openAdminPrompt();
+    if (initialMode === 'admin' && isAdminOwner) {
+      setAdminPass('');
+      setAdminView(true);
+      window.setTimeout(() => adminPasswordInputRef.current?.focus(), 30);
     } else if (initialMode === 'merchant') {
       setRoleTab('merchant');
       setAuthAction('login');
-      setAdminView(null);
+      setAdminView(false);
     } else if (initialMode === 'merchant-register') {
       setRoleTab('merchant');
       setAuthAction('signup');
-      setAdminView(null);
+      setAdminView(false);
     } else if (initialMode === 'lender') {
       setRoleTab('lender');
       setAuthAction('login');
-      setAdminView(null);
+      setAdminView(false);
     } else if (initialMode === 'lender-register') {
       setRoleTab('lender');
       setAuthAction('signup');
-      setAdminView(null);
+      setAdminView(false);
     } else {
       setRoleTab('member');
       setAuthAction(initialMode === 'member-login' ? 'login' : 'signup');
-      setAdminView(null);
+      setAdminView(false);
     }
-  }, [initialMode, openAdminPrompt]);
+  }, [initialMode, isAdminOwner]);
 
   // Esc key & Tab focus trap inside active modal
   useEffect(() => {
@@ -299,7 +284,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
           setResetRepeatPassword('');
           setResetCompleted(false);
         } else if (adminView) {
-          setAdminView(null);
+          setAdminView(false);
           clearErrors();
         } else {
           onClose?.();
@@ -348,12 +333,12 @@ export const LoginView: React.FC<LoginViewProps> = ({
     try {
       patternOk = new RegExp(authConfig.usernamePattern).test(clean);
     } catch {
-      patternOk = /^[a-zA-Z0-9._-]+$/.test(clean);
+      patternOk = /^(?:[a-zA-Z0-9._-]{3,40}|[^\s@]+@[^\s@]+\.[^\s@]+)$/.test(clean);
     }
     if (!patternOk || !/[a-zA-Z0-9]/.test(clean)) {
       setUsernameStatus({
         state: 'taken',
-        message: 'Letters, numbers and . _ - only.',
+        message: authConfig.usernameRuleText,
       });
       return;
     }
@@ -494,13 +479,13 @@ export const LoginView: React.FC<LoginViewProps> = ({
     try {
       patternOk = new RegExp(authConfig.usernamePattern).test(cleanUser);
     } catch {
-      patternOk = /^[a-zA-Z0-9._-]+$/.test(cleanUser);
+      patternOk = /^(?:[a-zA-Z0-9._-]{3,40}|[^\s@]+@[^\s@]+\.[^\s@]+)$/.test(cleanUser);
     }
 
     if (cleanUser.length < authConfig.minUsernameLength) {
       errs.username = `Username must be at least ${authConfig.minUsernameLength} characters.`;
     } else if (!patternOk || !/[a-zA-Z0-9]/.test(cleanUser)) {
-      errs.username = 'Use letters, numbers, and . _ - only.';
+      errs.username = authConfig.usernameRuleText;
     }
 
     if (password.length < authConfig.minPasswordLength) {
@@ -654,7 +639,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
   };
 
   const handleAdminSubmit = async () => {
-    if (busy || submitSuccess) return;
+    if (busy || submitSuccess || !isAdminOwner) return;
     clearErrors();
     if (adminPass.length < authConfig.minPasswordLength) {
       setFieldErrors({
@@ -665,11 +650,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
     }
     setBusy(true);
     try {
-      const nextState =
-        adminView === 'adminClaim'
-          ? await api.adminClaim(adminPass)
-          : await api.adminLogin(adminPass);
-      setAdminView(null);
+      const nextState = await api.adminLogin(adminPass);
+      setAdminView(false);
       onAuthenticated(nextState);
     } catch (err) {
       if (err instanceof ApiError && err.fields?.password) {
@@ -713,8 +695,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
     }
   };
 
-  // Admin Login / Initial Admin Setup view inside the same clean card shell
-  if (adminView) {
+  // Admin Sign In view (rendered only when verified owner opens Admin Login)
+  if (adminView && isAdminOwner) {
     return (
       <div
         ref={cardRef}
@@ -732,7 +714,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
               className="auth-brand-logo"
             />
             <h2 id={titleId} className="auth-title">
-              {adminView === 'adminClaim' ? 'Set Admin Password' : 'Admin Sign In'}
+              Admin Sign In
             </h2>
           </div>
           {onClose && (
@@ -749,9 +731,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
 
         <div className="auth-body">
           <p className="auth-role-desc">
-            {adminView === 'adminClaim'
-              ? 'First-time setup: choose a unique admin password to protect the Admin dashboard.'
-              : 'Private platform dashboard — enter the admin password to continue.'}
+            Private platform dashboard — enter the admin password to continue.
           </p>
 
           {bannerError && (
@@ -806,8 +786,6 @@ export const LoginView: React.FC<LoginViewProps> = ({
                   <Loader2 size={18} className="auth-spin" aria-hidden />
                   <span>Verifying...</span>
                 </>
-              ) : adminView === 'adminClaim' ? (
-                'Set Admin Password & Enter →'
               ) : (
                 'Enter Admin Dashboard →'
               )}
@@ -819,7 +797,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
               type="button"
               className="auth-link-btn"
               onClick={() => {
-                setAdminView(null);
+                setAdminView(false);
                 clearErrors();
               }}
             >
@@ -1333,16 +1311,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
         )}
 
         {/* Quiet footer row */}
-        <div className="auth-footer">
-          <button
-            type="button"
-            className="auth-link-btn"
-            onClick={() => void openAdminPrompt()}
-          >
-            Admin? Sign in here
-          </button>
-
-          {authConfig.enableDemoFill && (
+        {authConfig.enableDemoFill && (
+          <div className="auth-footer">
             <button
               type="button"
               className="auth-link-btn"
@@ -1356,8 +1326,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
             >
               Fill demo ({demo.username})
             </button>
-          )}
-        </div>
+          </div>
+        )}
       </div>
 
       {/* Private New Password Modal */}

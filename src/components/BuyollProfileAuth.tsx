@@ -21,6 +21,7 @@ type LoginRole = Role;
 
 interface BuyollProfileAuthProps {
   initialRole?: Role;
+  allowAdminLogin?: boolean;
   onAuthenticated: (state: AppState) => void;
   onToast: (msg: string) => void;
 }
@@ -126,10 +127,10 @@ const LOGIN_ROLE_COPY: Record<
 
 const DEFAULT_AUTH_CONFIG: AuthConfig = {
   minUsernameLength: 3,
-  maxUsernameLength: 40,
+  maxUsernameLength: 80,
   minPasswordLength: 4,
-  usernamePattern: '^[a-zA-Z0-9._-]+$',
-  usernameRuleText: 'Letters, numbers, and . _ - only (at least 3 characters)',
+  usernamePattern: '^(?:[a-zA-Z0-9._-]{3,40}|[^\\s@]+@[^\\s@]+\\.[^\\s@]+)$',
+  usernameRuleText: 'Email address or letters, numbers, and . _ - (min 3 characters)',
   enableDemoFill: true,
 };
 
@@ -155,6 +156,7 @@ function evaluatePasswordStrength(
 
 export const BuyollProfileAuth: React.FC<BuyollProfileAuthProps> = ({
   initialRole = 'member',
+  allowAdminLogin = false,
   onAuthenticated,
   onToast,
 }) => {
@@ -163,7 +165,9 @@ export const BuyollProfileAuth: React.FC<BuyollProfileAuthProps> = ({
 
   // Panel state: false = Login (left), true = Sign Up (right)
   const [isSignUpPanel, setIsSignUpPanel] = useState(false);
-  const [loginRole, setLoginRole] = useState<LoginRole>(initialRole);
+  const [loginRole, setLoginRole] = useState<LoginRole>(
+    initialRole === 'admin' && !allowAdminLogin ? 'member' : initialRole
+  );
   const [signupRole, setSignupRole] = useState<AccountRole>(
     initialRole === 'admin' ? 'member' : initialRole
   );
@@ -171,7 +175,6 @@ export const BuyollProfileAuth: React.FC<BuyollProfileAuthProps> = ({
   // Login & forgot password state
   const [loginUsername, setLoginUsername] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
-  const [adminConfigured, setAdminConfigured] = useState<boolean>(true);
   const [forgotMode, setForgotMode] = useState(false);
   const [forgotUsername, setForgotUsername] = useState('');
   const [failedLoginCount, setFailedLoginCount] = useState(0);
@@ -241,20 +244,10 @@ export const BuyollProfileAuth: React.FC<BuyollProfileAuthProps> = ({
   }, []);
 
   useEffect(() => {
-    if (loginRole !== 'admin') return;
-    let active = true;
-    api
-      .adminStatus()
-      .then(({ configured }) => {
-        if (active) setAdminConfigured(configured);
-      })
-      .catch(() => {
-        // Keep default
-      });
-    return () => {
-      active = false;
-    };
-  }, [loginRole]);
+    if (!allowAdminLogin && loginRole === 'admin') {
+      setLoginRole('member');
+    }
+  }, [allowAdminLogin, loginRole]);
 
   // Debounced live username availability check for Sign Up
   useEffect(() => {
@@ -271,12 +264,12 @@ export const BuyollProfileAuth: React.FC<BuyollProfileAuthProps> = ({
     try {
       patternOk = new RegExp(authConfig.usernamePattern).test(clean);
     } catch {
-      patternOk = /^[a-zA-Z0-9._-]+$/.test(clean);
+      patternOk = /^(?:[a-zA-Z0-9._-]{3,40}|[^\s@]+@[^\s@]+\.[^\s@]+)$/.test(clean);
     }
     if (!patternOk || !/[a-zA-Z0-9]/.test(clean)) {
       setUsernameStatus({
         state: 'taken',
-        message: 'Letters, numbers, and . _ - only.',
+        message: authConfig.usernameRuleText,
       });
       return;
     }
@@ -370,6 +363,10 @@ export const BuyollProfileAuth: React.FC<BuyollProfileAuthProps> = ({
     setLoginError(null);
 
     if (loginRole === 'admin') {
+      if (!allowAdminLogin) {
+        setLoginRole('member');
+        return;
+      }
       if (loginPassword.length < authConfig.minPasswordLength) {
         setLoginError({
           message: `Enter admin password (at least ${authConfig.minPasswordLength} characters).`,
@@ -380,9 +377,7 @@ export const BuyollProfileAuth: React.FC<BuyollProfileAuthProps> = ({
       }
       setBusy(true);
       try {
-        const nextState = adminConfigured
-          ? await api.adminLogin(loginPassword)
-          : await api.adminClaim(loginPassword);
+        const nextState = await api.adminLogin(loginPassword);
         completeTransition('login', nextState);
       } catch (err) {
         if (err instanceof ApiError) {
@@ -448,13 +443,13 @@ export const BuyollProfileAuth: React.FC<BuyollProfileAuthProps> = ({
     try {
       patternOk = new RegExp(authConfig.usernamePattern).test(cleanUser);
     } catch {
-      patternOk = /^[a-zA-Z0-9._-]+$/.test(cleanUser);
+      patternOk = /^(?:[a-zA-Z0-9._-]{3,40}|[^\s@]+@[^\s@]+\.[^\s@]+)$/.test(cleanUser);
     }
 
     if (cleanUser.length < authConfig.minUsernameLength) {
       fields.username = `Username must be at least ${authConfig.minUsernameLength} characters.`;
     } else if (!patternOk || !/[a-zA-Z0-9]/.test(cleanUser)) {
-      fields.username = 'Use letters, numbers, and . _ - only.';
+      fields.username = authConfig.usernameRuleText;
     }
     if (signupPassword.length < authConfig.minPasswordLength) {
       fields.password = `Password must be at least ${authConfig.minPasswordLength} characters.`;
@@ -859,16 +854,17 @@ export const BuyollProfileAuth: React.FC<BuyollProfileAuthProps> = ({
             <h2 className="bpa-heading">
               <InIcon size={20} aria-hidden />
               <span>
-                {loginRole === 'admin' && !adminConfigured
-                  ? 'Set Admin Password'
-                  : forgotMode
-                    ? `Reset ${loginRole[0].toUpperCase() + loginRole.slice(1)} Password`
-                    : inMeta.title}
+                {forgotMode
+                  ? `Reset ${loginRole[0].toUpperCase() + loginRole.slice(1)} Password`
+                  : inMeta.title}
               </span>
             </h2>
 
             <div className="bpa-role-tabs" role="tablist" aria-label="Login role">
-              {(['member', 'merchant', 'lender', 'admin'] as const).map((r) => (
+              {(allowAdminLogin
+                ? (['member', 'merchant', 'lender', 'admin'] as const)
+                : (['member', 'merchant', 'lender'] as const)
+              ).map((r) => (
                 <button
                   key={r}
                   type="button"
@@ -883,11 +879,9 @@ export const BuyollProfileAuth: React.FC<BuyollProfileAuthProps> = ({
             </div>
 
             <p className="bpa-hint">
-              {loginRole === 'admin' && !adminConfigured
-                ? 'First-time setup: choose a unique admin password to secure the Admin dashboard.'
-                : forgotMode
-                  ? `Enter your ${loginRole} username to open a private screen and set a new password.`
-                  : inMeta.hint}
+              {forgotMode
+                ? `Enter your ${loginRole} username to open a private screen and set a new password.`
+                : inMeta.hint}
             </p>
 
             {loginError && (
@@ -984,11 +978,7 @@ export const BuyollProfileAuth: React.FC<BuyollProfileAuthProps> = ({
                     <PasswordInput
                       ref={loginPassRef}
                       className="bpa-input"
-                      placeholder={
-                        loginRole === 'admin' && !adminConfigured
-                          ? 'Choose admin password (min 4 chars)'
-                          : 'Password'
-                      }
+                      placeholder="Password"
                       value={loginPassword}
                       onChange={(e) => {
                         setLoginPassword(e.target.value);
@@ -1039,8 +1029,6 @@ export const BuyollProfileAuth: React.FC<BuyollProfileAuthProps> = ({
                       <Loader2 size={15} className="auth-spin" aria-hidden />
                       <span>Signing In...</span>
                     </>
-                  ) : loginRole === 'admin' && !adminConfigured ? (
-                    <span>Set Admin Password</span>
                   ) : (
                     <span>{inMeta.btn}</span>
                   )}

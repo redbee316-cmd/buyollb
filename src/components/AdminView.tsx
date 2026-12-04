@@ -1,7 +1,9 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { DEFAULT_CAMPAIGN_SETTINGS, DEFAULT_GIFT_CATALOG, isCampaignWindowActive } from '../../shared/promotions';
+import { api } from '../api/client';
 import { LN } from '../utils/defaults';
 import type {
+  AdminAuditEntry,
   AppState,
   CampaignSettings,
   DepositItem,
@@ -15,6 +17,7 @@ import type {
 } from '../types/buyoll';
 import { BM, K, dn } from '../utils/format';
 import { AdminTickerPanel } from './AdminTickerPanel';
+import { PasswordInput } from './PasswordInput';
 import { PageTop, ProductThumb, ProfileView, WishlistView } from './SharedViews';
 import type { AuthModalMode } from './LoginView';
 
@@ -46,6 +49,7 @@ interface AdminViewProps {
   onDeleteTickerItem?: (id: string) => Promise<string | void> | void;
   onReorderTickerItems?: (orderedIds: string[]) => Promise<string | void> | void;
   onToggleWishlist: (pid: number) => void;
+  onSyncState?: (state: AppState) => void;
   onAuthenticated: (state: AppState) => void;
   onToast: (msg: string) => void;
   onRequireAuth: (mode: AuthModalMode, msg?: string) => void;
@@ -79,6 +83,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
   onDeleteTickerItem,
   onReorderTickerItems,
   onToggleWishlist,
+  onSyncState,
   onAuthenticated,
   onToast,
   onRequireAuth,
@@ -98,7 +103,68 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const [newGiftName, setNewGiftName] = useState('');
   const [modFilter, setModFilter] = useState<'all' | 'featured' | 'promoted' | 'hidden'>('all');
   const [revPeriod, setRevPeriod] = useState<'day' | 'month' | 'year' | 'all'>('day');
+  const [currentAdminPw, setCurrentAdminPw] = useState('');
+  const [newAdminPw, setNewAdminPw] = useState('');
+  const [repeatAdminPw, setRepeatAdminPw] = useState('');
+  const [pwBusy, setPwBusy] = useState(false);
+  const [pwError, setPwError] = useState<string | null>(null);
+  const [auditEntries, setAuditEntries] = useState<AdminAuditEntry[]>(() => state.adminAuditLog || []);
+  const [auditLoading, setAuditLoading] = useState(false);
   const wishlistCount = (state.wishlist || []).length;
+
+  useEffect(() => {
+    if (Array.isArray(state.adminAuditLog)) {
+      setAuditEntries(state.adminAuditLog);
+    }
+  }, [state.adminAuditLog]);
+
+  const handleRefreshAuditLog = async () => {
+    setAuditLoading(true);
+    try {
+      const res = await api.adminAuditLog();
+      setAuditEntries(res.auditLog || []);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Could not load security audit log');
+    } finally {
+      setAuditLoading(false);
+    }
+  };
+
+  const handleChangeAdminPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (pwBusy) return;
+    setPwError(null);
+    if (!currentAdminPw) {
+      setPwError('Enter your current admin password.');
+      return;
+    }
+    if (newAdminPw.length < 8) {
+      setPwError('New admin password must be at least 8 characters.');
+      return;
+    }
+    if (newAdminPw !== repeatAdminPw) {
+      setPwError('New passwords do not match.');
+      return;
+    }
+    setPwBusy(true);
+    try {
+      const res = await api.adminChangePassword(currentAdminPw, newAdminPw, repeatAdminPw);
+      setCurrentAdminPw('');
+      setNewAdminPw('');
+      setRepeatAdminPw('');
+      if (onSyncState) {
+        onSyncState(res.state);
+      }
+      if (Array.isArray(res.state.adminAuditLog)) {
+        setAuditEntries(res.state.adminAuditLog);
+      }
+      onToast('Admin password updated successfully');
+    } catch (err) {
+      setPwError(err instanceof Error ? err.message : 'Could not update admin password.');
+    } finally {
+      setPwBusy(false);
+    }
+  };
 
   if (t === 'wishlist') {
     return (
@@ -116,6 +182,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
       <ProfileView
         name={state.name}
         role="admin"
+        isAdminOwner={state.isAdminOwner}
         wishlistCount={wishlistCount}
         settings={settings}
         savingSettings={savingSettings}
@@ -815,6 +882,113 @@ export const AdminView: React.FC<AdminViewProps> = ({
               onToast={onToast}
             />
           )}
+
+        <div className="card">
+          <h3 style={{ marginBottom: '4px' }}>🔐 Change Admin Password</h3>
+          <p className="mu" style={{ marginBottom: '8px' }}>
+            Password updates are stored hashed with bcrypt and persist across server restarts.
+          </p>
+          {pwError && (
+            <div className="bpa-alert error" role="alert" style={{ marginBottom: '8px' }}>
+              <span>{pwError}</span>
+            </div>
+          )}
+          <form onSubmit={(e) => void handleChangeAdminPassword(e)}>
+            <label className="mu" htmlFor="admin-cur-pw">
+              Current admin password
+            </label>
+            <PasswordInput
+              id="admin-cur-pw"
+              placeholder="Enter current admin password"
+              value={currentAdminPw}
+              onChange={(e) => setCurrentAdminPw(e.target.value)}
+              autoComplete="current-password"
+            />
+            <label className="mu" htmlFor="admin-new-pw" style={{ marginTop: '6px', display: 'block' }}>
+              New admin password (min 8 characters)
+            </label>
+            <PasswordInput
+              id="admin-new-pw"
+              placeholder="At least 8 characters"
+              value={newAdminPw}
+              onChange={(e) => setNewAdminPw(e.target.value)}
+              autoComplete="new-password"
+            />
+            <label className="mu" htmlFor="admin-rep-pw" style={{ marginTop: '6px', display: 'block' }}>
+              Repeat new admin password
+            </label>
+            <PasswordInput
+              id="admin-rep-pw"
+              placeholder="Repeat new admin password"
+              value={repeatAdminPw}
+              onChange={(e) => setRepeatAdminPw(e.target.value)}
+              autoComplete="new-password"
+            />
+            <button
+              type="submit"
+              className="btn y bl"
+              style={{ marginTop: '10px' }}
+              disabled={pwBusy}
+            >
+              {pwBusy ? 'Updating Password...' : 'Update Admin Password'}
+            </button>
+          </form>
+        </div>
+
+        <div className="card">
+          <div className="row sp" style={{ marginBottom: '6px' }}>
+            <h3>🛡️ Admin Security Audit Log</h3>
+            <button
+              type="button"
+              className="btn o sm"
+              disabled={auditLoading}
+              onClick={() => void handleRefreshAuditLog()}
+            >
+              {auditLoading ? 'Refreshing...' : 'Refresh'}
+            </button>
+          </div>
+          <p className="mu" style={{ marginBottom: '8px' }}>
+            Recent admin sign-ins, failed password attempts, lockouts, password changes, and unauthorized probe attempts.
+          </p>
+          {auditEntries.length === 0 ? (
+            <p className="mu">No security events recorded yet.</p>
+          ) : (
+            <div style={{ maxHeight: '260px', overflowY: 'auto' }}>
+              {auditEntries.slice(0, 30).map((entry) => (
+                <div
+                  key={entry.id}
+                  style={{
+                    padding: '6px 0',
+                    borderBottom: '1px solid #f1f5f9',
+                    fontSize: '12px',
+                  }}
+                >
+                  <div className="row sp" style={{ gap: '8px' }}>
+                    <span
+                      className={`bd ${
+                        entry.event === 'ADMIN_LOGIN_FAILURE' ||
+                        entry.event === 'ADMIN_LOGIN_LOCKOUT' ||
+                        entry.event === 'ADMIN_ACCESS_DENIED'
+                          ? 'r'
+                          : entry.event === 'ADMIN_STALE_SESSION_INVALIDATED'
+                            ? 'p'
+                            : ''
+                      }`}
+                    >
+                      {entry.event}
+                    </span>
+                    <span className="mu">{new Date(entry.timestamp).toLocaleString()}</span>
+                  </div>
+                  <div className="mu" style={{ marginTop: '2px' }}>
+                    {entry.email ? `Account: ${entry.email} · ` : ''}
+                    {entry.ip ? `IP: ${entry.ip}` : ''}
+                    {entry.detail ? ` · ${entry.detail}` : ''}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
 
         <div className="card mu">
           Loan commission: 5% deducted once per disbursed loan · Merchant Plans: KSh 250 / 750 / 1,500
