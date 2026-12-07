@@ -163,6 +163,28 @@ describe('Single-owner private Admin authentication, obfuscation & security cont
       verifyAdminPasswordConstantTime('AnotherEnvPassword!9', simulatedDb.adminCredential, storeMod.verifyPassword),
       false
     );
+
+    const initialEnvDb = {
+      adminCredential: {
+        bcryptHash: hashAdminPasswordBcrypt('OldInitPass!1'),
+        updatedAt: new Date().toISOString(),
+        source: 'initial_env' as const,
+      },
+    };
+    const synced = seedInitialAdminPasswordIfMissing(
+      initialEnvDb,
+      () => {},
+      { ADMIN_INITIAL_PASSWORD: TEST_INITIAL_ADMIN_PASS }
+    );
+    assert.equal(synced, true);
+    assert.equal(
+      verifyAdminPasswordConstantTime(TEST_INITIAL_ADMIN_PASS, initialEnvDb.adminCredential, storeMod.verifyPassword),
+      true
+    );
+    assert.equal(
+      verifyAdminPasswordConstantTime('OldInitPass!1', initialEnvDb.adminCredential, storeMod.verifyPassword),
+      false
+    );
   });
 
   it('returns identical standard 404 (no admin hint) to guests on every admin & removed claim route', async () => {

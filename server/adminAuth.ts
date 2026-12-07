@@ -148,8 +148,8 @@ export function verifyAdminPasswordConstantTime(
 }
 
 /**
- * Seeds the admin password hash ONCE from ADMIN_INITIAL_PASSWORD on first boot if no hash exists.
- * Never overwrites or resets an existing stored credential hash on restarts or redeploys.
+ * Seeds the admin password hash from ADMIN_INITIAL_PASSWORD if missing or still un-changed (`initial_env`).
+ * Never overwrites or resets a password explicitly changed by the owner (`source: 'changed'`).
  */
 export function seedInitialAdminPasswordIfMissing(
   db: { adminCredential: AdminCredentialRecord | null },
@@ -157,19 +157,16 @@ export function seedInitialAdminPasswordIfMissing(
   env: NodeJS.ProcessEnv = process.env
 ): boolean {
   const existing = db.adminCredential;
-  if (
-    existing &&
-    ((typeof existing.bcryptHash === 'string' && existing.bcryptHash.length > 0) ||
-      (typeof existing.salt === 'string' &&
-        existing.salt.length > 0 &&
-        typeof existing.hash === 'string' &&
-        existing.hash.length > 0))
-  ) {
+  if (existing?.source === 'changed') {
     return false;
   }
 
   const initialPassword = env.ADMIN_INITIAL_PASSWORD;
   if (typeof initialPassword !== 'string' || initialPassword.trim().length === 0) {
+    return false;
+  }
+
+  if (existing && verifyAdminPasswordConstantTime(initialPassword, existing)) {
     return false;
   }
 
