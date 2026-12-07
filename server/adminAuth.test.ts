@@ -343,7 +343,9 @@ describe('Single-owner private Admin authentication, obfuscation & security cont
     assert.equal(newPwLogin.status, 200);
     const freshAdminToken = String(newPwLogin.json.token);
 
-    // Simulate >30m inactivity and verify stale admin session is invalidated & returns 404
+    assert.equal(ADMIN_IDLE_TIMEOUT_MS, 60 * 60 * 1000);
+
+    // Simulate >60m inactivity and verify stale admin session is invalidated & returns 404
     const freshJti = (
       JSON.parse(Buffer.from(freshAdminToken.split('.')[0], 'base64url').toString('utf8')) as {
         jti: string;

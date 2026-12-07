@@ -3,7 +3,7 @@ import bcrypt from 'bcryptjs';
 import type { AdminAuditEntry, AdminAuditEvent, Role } from '../src/types/buyoll.ts';
 
 export const DEFAULT_ADMIN_OWNER_EMAIL = 'redbee316@gmail.com';
-export const ADMIN_IDLE_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes
+export const ADMIN_IDLE_TIMEOUT_MS = 60 * 60 * 1000; // 60 minutes
 export const ADMIN_MIN_PASSWORD_LENGTH = 8;
 export const ADMIN_MAX_LOGIN_FAILURES = 5;
 export const ADMIN_LOCKOUT_MS = 15 * 60 * 1000; // 15 minutes

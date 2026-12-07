@@ -170,11 +170,13 @@ function verifyToken(token: string): SessionPayload | null {
   try {
     const now = Date.now();
     const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as SessionPayload;
-    if (!parsed.exp || parsed.exp < now) return null;
+    if (!parsed.exp) return null;
     const db = getDb();
     if (db.revokedTokens.includes(parsed.jti)) return null;
     const stored = getSessionRecord(parsed.jti);
     if (!stored || stored.userId !== parsed.userId || stored.role !== parsed.role) return null;
+    const effectiveExp = parsed.role === 'admin' ? stored.exp : parsed.exp;
+    if (!effectiveExp || effectiveExp < now) return null;
 
     if (parsed.role === 'admin') {
       const userRecord = findUserById(parsed.userId);
