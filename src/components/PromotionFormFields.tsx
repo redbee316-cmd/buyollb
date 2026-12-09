@@ -7,7 +7,12 @@ import {
   EAST_AFRICA_COUNTRIES,
   isCampaignWindowActive,
 } from '../../shared/promotions';
+import {
+  DEFAULT_MAX_DIRECT_ORDER_QTY,
+  validateDirectBuyProductConfig,
+} from '../../shared/directBuy';
 import type {
+  BulkPriceTier,
   CampaignSettings,
   FreeGiftConfig,
   FreeShippingConfig,
@@ -21,12 +26,20 @@ export interface ProductPromosDraft {
   freeShipping: FreeShippingConfig | null;
   freeGift: FreeGiftConfig | null;
   campaigns: ProductCampaignsConfig | null;
+  bulkTiers?: BulkPriceTier[] | null;
+  moq?: number | null;
+  maxOrderQty?: number | null;
+  allowCampaignTierStack?: boolean | null;
 }
 
 export function createDraftFromProduct(p?: {
   freeShipping?: FreeShippingConfig | null;
   freeGift?: FreeGiftConfig | null;
   campaigns?: ProductCampaignsConfig | null;
+  bulkTiers?: BulkPriceTier[] | null;
+  moq?: number | null;
+  maxOrderQty?: number | null;
+  allowCampaignTierStack?: boolean | null;
 }): ProductPromosDraft {
   return {
     freeShipping: p?.freeShipping?.enabled
@@ -61,6 +74,13 @@ export function createDraftFromProduct(p?: {
           cyberMonday: p.campaigns.cyberMonday?.enabled ? { ...p.campaigns.cyberMonday } : null,
         }
       : null,
+    bulkTiers:
+      Array.isArray(p?.bulkTiers) && p.bulkTiers.length > 0
+        ? p.bulkTiers.map((t) => ({ ...t }))
+        : null,
+    moq: p?.moq ?? null,
+    maxOrderQty: p?.maxOrderQty ?? null,
+    allowCampaignTierStack: p?.allowCampaignTierStack ?? null,
   };
 }
 
@@ -88,7 +108,10 @@ export const PromotionFormFields: React.FC<PromotionFormFieldsProps> = ({
       Boolean(value.freeShipping?.enabled) ||
       Boolean(value.freeGift?.enabled) ||
       Boolean(value.campaigns?.blackFriday?.enabled) ||
-      Boolean(value.campaigns?.cyberMonday?.enabled)
+      Boolean(value.campaigns?.cyberMonday?.enabled) ||
+      Boolean(value.bulkTiers && value.bulkTiers.length > 0) ||
+      Boolean(value.moq && value.moq > 1) ||
+      Boolean(value.maxOrderQty)
   );
   const [uploadingGift, setUploadingGift] = useState(false);
 
@@ -96,6 +119,13 @@ export const PromotionFormFields: React.FC<PromotionFormFieldsProps> = ({
   const fg = value.freeGift;
   const bf = value.campaigns?.blackFriday || null;
   const cm = value.campaigns?.cyberMonday || null;
+  const tiers = value.bulkTiers || [];
+  const bulkValidation = validateDirectBuyProductConfig(normalPrice || 1, {
+    bulkTiers: tiers.length > 0 ? tiers : null,
+    moq: value.moq ?? null,
+    maxOrderQty: value.maxOrderQty ?? null,
+    allowCampaignTierStack: value.allowCampaignTierStack ?? null,
+  });
 
   const bfWin = isCampaignWindowActive(campaignSettings.blackFriday);
   const cmWin = isCampaignWindowActive(campaignSettings.cyberMonday);
@@ -160,9 +190,9 @@ export const PromotionFormFields: React.FC<PromotionFormFieldsProps> = ({
       >
         <div>
           <b style={{ fontSize: '13px' }}>
-            ✨ Optional Product Offers (Free Shipping, Free Gift &amp; Seasonal Sale)
+            ✨ Optional Offers &amp; Direct Buy Wholesale Tiers (Shipping, Gift, Sale, Bulk Pricing)
           </b>
-          <div className="mu">All optional — leave unchecked to publish as a standard product</div>
+          <div className="mu">All optional — leave empty to publish as a standard product</div>
         </div>
         <button type="button" className="btn o sm">
           {expanded ? 'Hide' : 'Configure'}
@@ -603,6 +633,211 @@ export const PromotionFormFields: React.FC<PromotionFormFieldsProps> = ({
                 </div>
               )}
             </div>
+          </div>
+
+          {/* 4. DIRECT BUY BULK PRICING TIERS, MOQ & MAX ORDER QTY */}
+          <div className="card" style={{ margin: 0, background: '#fff' }}>
+            <div className="row sp" style={{ flexWrap: 'wrap', gap: '6px' }}>
+              <div>
+                <b style={{ fontSize: '13px' }}>
+                  📦 Bulk Price Tiers &amp; Direct Buy Limits (Retail / Wholesale)
+                </b>
+                <div className="mu">
+                  Optional: let Direct Buy shoppers unlock lower unit prices on larger quantities.
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn o sm"
+                onClick={() => {
+                  const lastMax = tiers.length > 0 ? tiers[tiers.length - 1].maxQty : null;
+                  const nextMin =
+                    tiers.length === 0
+                      ? 1
+                      : lastMax != null
+                        ? lastMax + 1
+                        : tiers[tiers.length - 1].minQty + 10;
+                  const prevPrice =
+                    tiers.length > 0
+                      ? tiers[tiers.length - 1].unitPrice
+                      : Math.max(1, Math.round(normalPrice || 100));
+                  const suggestedPrice =
+                    tiers.length === 0
+                      ? prevPrice
+                      : Math.max(1, Math.round(prevPrice * 0.88));
+                  const updatedTiers: BulkPriceTier[] =
+                    tiers.length > 0 && lastMax == null
+                      ? tiers.map((t, idx) =>
+                          idx === tiers.length - 1 ? { ...t, maxQty: t.minQty + 9 } : t
+                        )
+                      : [...tiers];
+                  const adjustedNextMin =
+                    updatedTiers.length > 0
+                      ? (updatedTiers[updatedTiers.length - 1].maxQty ||
+                          updatedTiers[updatedTiers.length - 1].minQty + 9) + 1
+                      : nextMin;
+                  onChange({
+                    ...value,
+                    bulkTiers: [
+                      ...updatedTiers,
+                      {
+                        minQty: adjustedNextMin,
+                        maxQty: updatedTiers.length === 0 ? 9 : null,
+                        unitPrice: Math.min(prevPrice - (tiers.length > 0 ? 1 : 0), suggestedPrice) || 1,
+                      },
+                    ],
+                  });
+                }}
+              >
+                + Add Bulk Tier
+              </button>
+            </div>
+
+            <div className="row" style={{ gap: '8px', flexWrap: 'wrap', marginTop: '8px' }}>
+              <div style={{ flex: 1, minWidth: '135px' }}>
+                <label className="mu">Minimum Order Qty (MOQ, optional)</label>
+                <input
+                  type="number"
+                  min={1}
+                  placeholder="1 (retail single unit)"
+                  value={value.moq ?? ''}
+                  onChange={(e) =>
+                    onChange({
+                      ...value,
+                      moq: e.target.value ? Number(e.target.value) : null,
+                    })
+                  }
+                />
+              </div>
+              <div style={{ flex: 1, minWidth: '145px' }}>
+                <label className="mu">Max Order Qty per Direct Buy</label>
+                <input
+                  type="number"
+                  min={1}
+                  placeholder={`Default ${DEFAULT_MAX_DIRECT_ORDER_QTY} (capped by stock)`}
+                  value={value.maxOrderQty ?? ''}
+                  onChange={(e) =>
+                    onChange({
+                      ...value,
+                      maxOrderQty: e.target.value ? Number(e.target.value) : null,
+                    })
+                  }
+                />
+              </div>
+            </div>
+
+            {tiers.length > 0 && (
+              <div style={{ marginTop: '8px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                {tiers.map((tier, idx) => (
+                  <div
+                    key={idx}
+                    className="row"
+                    style={{
+                      gap: '6px',
+                      flexWrap: 'wrap',
+                      padding: '6px',
+                      borderRadius: '8px',
+                      border: '1px solid #e4e4e7',
+                      background: '#fafafa',
+                    }}
+                  >
+                    <div style={{ width: '78px' }}>
+                      <label className="mu" style={{ fontSize: '10px' }}>Min Qty</label>
+                      <input
+                        type="number"
+                        min={1}
+                        value={tier.minQty || ''}
+                        onChange={(e) => {
+                          const next = tiers.map((t, i) =>
+                            i === idx ? { ...t, minQty: Number(e.target.value) || 1 } : t
+                          );
+                          onChange({ ...value, bulkTiers: next });
+                        }}
+                      />
+                    </div>
+                    <div style={{ width: '88px' }}>
+                      <label className="mu" style={{ fontSize: '10px' }}>Max Qty (blank=+)</label>
+                      <input
+                        type="number"
+                        min={1}
+                        placeholder="+"
+                        value={tier.maxQty ?? ''}
+                        onChange={(e) => {
+                          const next = tiers.map((t, i) =>
+                            i === idx
+                              ? { ...t, maxQty: e.target.value ? Number(e.target.value) : null }
+                              : t
+                          );
+                          onChange({ ...value, bulkTiers: next });
+                        }}
+                      />
+                    </div>
+                    <div style={{ flex: 1, minWidth: '110px' }}>
+                      <label className="mu" style={{ fontSize: '10px' }}>Unit Price (KSh)</label>
+                      <input
+                        type="number"
+                        min={1}
+                        value={tier.unitPrice || ''}
+                        onChange={(e) => {
+                          const next = tiers.map((t, i) =>
+                            i === idx ? { ...t, unitPrice: Number(e.target.value) || 0 } : t
+                          );
+                          onChange({ ...value, bulkTiers: next });
+                        }}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      className="btn o sm"
+                      style={{ marginTop: '12px', color: '#dc2626', borderColor: '#fecaca' }}
+                      onClick={() => {
+                        const next = tiers.filter((_, i) => i !== idx);
+                        onChange({ ...value, bulkTiers: next.length > 0 ? next : null });
+                      }}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                ))}
+
+                <label
+                  className="row"
+                  style={{ gap: '6px', cursor: 'pointer', fontSize: '12px', marginTop: '2px' }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={Boolean(value.allowCampaignTierStack)}
+                    onChange={(e) =>
+                      onChange({
+                        ...value,
+                        allowCampaignTierStack: e.target.checked ? true : null,
+                      })
+                    }
+                    style={{ width: 'auto', margin: 0 }}
+                  />
+                  <span>
+                    Allow Black Friday / Cyber Monday discount to stack on bulk tier prices
+                    (unchecked = lowest price wins)
+                  </span>
+                </label>
+              </div>
+            )}
+
+            {bulkValidation.error && (
+              <div
+                style={{
+                  marginTop: '6px',
+                  fontSize: '11px',
+                  color: '#b91c1c',
+                  background: '#fef2f2',
+                  border: '1px solid #fecaca',
+                  padding: '6px 8px',
+                  borderRadius: '8px',
+                }}
+              >
+                ⚠️ {bulkValidation.error}
+              </div>
+            )}
           </div>
         </div>
       )}

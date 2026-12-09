@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { getOrderStatusLabel } from '../../shared/directBuy';
 import type { AppState, PendingGroupPayment, Tab, UserSettings } from '../types/buyoll';
 import { BM, K, dn, inst } from '../utils/format';
 import type { AuthModalMode } from './LoginView';
@@ -210,12 +211,18 @@ export const MerchantView: React.FC<MerchantViewProps> = ({
               isPromoted ||
               p.freeShipping?.enabled ||
               p.freeGift?.enabled ||
-              p.activeCampaign) && (
+              p.activeCampaign ||
+              (Array.isArray(p.bulkTiers) && p.bulkTiers.length > 0) ||
+              (p.moq && p.moq > 1)) && (
               <div className="row" style={{ marginTop: '4px', gap: '4px', flexWrap: 'wrap' }}>
                 {isFeatured && <span className="bd p">⭐ Featured</span>}
                 {isPromoted && <span className="bd r">🔥 Promoted</span>}
                 {p.freeShipping?.enabled && <span className="bd">🚚 Free Shipping</span>}
                 {p.freeGift?.enabled && <span className="bd p">🎁 {p.freeGift.name}</span>}
+                {Array.isArray(p.bulkTiers) && p.bulkTiers.length > 0 && (
+                  <span className="bd">📦 {p.bulkTiers.length} Bulk Tier(s)</span>
+                )}
+                {p.moq && p.moq > 1 && <span className="bd">MOQ {p.moq}</span>}
                 {p.activeCampaign && (
                   <span className="bd" style={{ background: '#18181b', color: '#ffd000' }}>
                     {p.activeCampaign.label}: {K(p.activeCampaign.campaignPrice)}
@@ -379,6 +386,9 @@ export const MerchantView: React.FC<MerchantViewProps> = ({
           <button type="button" className="btn y sm" onClick={() => onGo('wallet')}>
             👛 Open Private Wallet
           </button>
+          <button type="button" className="btn o sm" onClick={() => onGo('home', 'shop')}>
+            🛍️ Shop &amp; Direct Buy
+          </button>
           <button type="button" className="btn o sm" onClick={() => onGo('wishlist')}>
             ❤️ Wishlist ({wishlistCount})
           </button>
@@ -437,13 +447,14 @@ export const MerchantView: React.FC<MerchantViewProps> = ({
       {(state.orders || []).length > 0 && (
         <>
           <h3 style={{ marginTop: '12px' }}>
-            Direct Orders &amp; Gift Fulfillment ({(state.orders || []).length})
+            Direct Buy Orders &amp; Gift Fulfillment ({(state.orders || []).length})
           </h3>
           {(state.orders || []).map((ord) => (
             <div key={ord.id} className="card">
               <div className="row sp" style={{ flexWrap: 'wrap', gap: '6px' }}>
                 <b>
-                  {ord.buyerName} · {ord.productName} × {ord.quantity}
+                  {ord.orderNumber || ord.code} · {ord.buyerName} · {ord.productName} ×{' '}
+                  {ord.quantity}
                 </b>
                 <span
                   className={`bd ${
@@ -454,16 +465,34 @@ export const MerchantView: React.FC<MerchantViewProps> = ({
                         : ''
                   }`}
                 >
-                  {ord.status.replace('_', ' ')}
+                  {getOrderStatusLabel(ord.status)}
                 </span>
               </div>
               <div className="mu" style={{ marginTop: '4px' }}>
-                Code: <b>{ord.code}</b> · {ord.country} · Total Paid: <b>{K(ord.totalPaid)}</b>
+                M-Pesa Code: <b>{ord.code}</b> · {ord.country} · Total Paid:{' '}
+                <b>{K(ord.totalPaid)}</b>
                 {ord.freeShippingApplied
                   ? ` · 🚚 Free Shipping (Merchant shipping cost: ${K(ord.merchantShippingCost)})`
                   : ` · Shipping: ${K(ord.shippingFee)}`}
                 {' · '}Net Payout: <b>{K(ord.merchantNetPayout)}</b>
+                {ord.delivery && (
+                  <>
+                    <br />
+                    📍 Deliver to: <b>{ord.delivery.fullName}</b> ({ord.delivery.phone}) ·{' '}
+                    {ord.delivery.street}, {ord.delivery.town}, {ord.delivery.country}
+                  </>
+                )}
               </div>
+              {Array.isArray(ord.items) && ord.items.length > 1 && (
+                <div style={{ marginTop: '4px', fontSize: '12px' }}>
+                  {ord.items.map((li) => (
+                    <div key={li.productId} className="mu">
+                      • {li.productName} × {li.quantity} @ {K(li.unitPrice)} ={' '}
+                      <b>{K(li.itemSubtotal)}</b>
+                    </div>
+                  ))}
+                </div>
+              )}
               {ord.giftIncluded && (
                 <div style={{ marginTop: '4px' }}>
                   <span className="bd p">🎁 Gift included: {ord.giftIncluded.name}</span>
@@ -500,6 +529,28 @@ export const MerchantView: React.FC<MerchantViewProps> = ({
                   </button>
                 </div>
               )}
+            </div>
+          ))}
+        </>
+      )}
+
+      {(state.myPurchases || []).length > 0 && (
+        <>
+          <h3 style={{ marginTop: '12px' }}>
+            🛍️ My Direct Buy Purchases ({(state.myPurchases || []).length})
+          </h3>
+          {(state.myPurchases || []).map((ord) => (
+            <div key={`buy-${ord.id}`} className="card" style={{ background: '#fafafa' }}>
+              <div className="row sp" style={{ flexWrap: 'wrap', gap: '6px' }}>
+                <b>
+                  {ord.orderNumber || ord.code} · {ord.productName} × {ord.quantity}
+                </b>
+                <span className="bd p">{getOrderStatusLabel(ord.status)}</span>
+              </div>
+              <div className="mu" style={{ marginTop: '3px' }}>
+                From: <b>{ord.merchant}</b> (Till {ord.till}) · Code: <b>{ord.code}</b> · Total:{' '}
+                <b>{K(ord.totalPaid)}</b>
+              </div>
             </div>
           ))}
         </>

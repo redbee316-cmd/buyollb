@@ -130,6 +130,32 @@ export interface Product {
   campaigns?: ProductCampaignsConfig | null;
   activeCampaign?: EffectiveCampaignState | null;
   effectivePrice?: number;
+  bulkTiers?: BulkPriceTier[] | null;
+  moq?: number | null;
+  maxOrderQty?: number | null;
+  allowCampaignTierStack?: boolean | null;
+}
+
+export interface BulkPriceTier {
+  minQty: number;
+  maxQty?: number | null;
+  unitPrice: number;
+}
+
+export interface DeliveryDetails {
+  fullName: string;
+  phone: string;
+  country: string;
+  town: string;
+  street: string;
+}
+
+export interface CartItem {
+  productId: number;
+  quantity: number;
+  addedUnitPrice?: number;
+  unitPriceWhenAdded?: number;
+  addedAt?: string;
 }
 
 export interface FreeShippingConfig {
@@ -206,10 +232,29 @@ export interface OrderGiftAttachment {
   imageUrl?: string | null;
 }
 
+export interface OrderLineItem {
+  productId: number;
+  productName: string;
+  quantity: number;
+  originalUnitPrice: number;
+  unitPrice: number;
+  itemSubtotal: number;
+  discountTotal: number;
+  campaignType?: CampaignType | null;
+  campaignLabel?: string | null;
+  shippingFee: number;
+  freeShippingApplied: boolean;
+  merchantShippingCost: number;
+  giftIncluded?: OrderGiftAttachment | null;
+}
+
 export interface OrderRecord {
   id: string;
+  orderNumber?: string;
+  checkoutBatchId?: string;
   userId: string;
   buyerName: string;
+  isGuest?: boolean;
   productId: number;
   productName: string;
   merchant: string;
@@ -230,8 +275,28 @@ export interface OrderRecord {
   totalPaid: number;
   merchantNetPayout: number;
   giftIncluded?: OrderGiftAttachment | null;
+  giftsIncluded?: OrderGiftAttachment[];
+  items?: OrderLineItem[];
+  delivery?: DeliveryDetails;
   status: 'paid' | 'pending_approval' | 'fulfilled' | 'declined';
   idempotencyKey?: string;
+  createdAt: string;
+  fulfilledAt?: string;
+}
+
+export interface GuestOrderReceipt {
+  orderNumber: string;
+  merchant: string;
+  till?: string;
+  status: 'paid' | 'pending_approval' | 'fulfilled' | 'declined';
+  country: string;
+  items: OrderLineItem[];
+  totalPaid: number;
+  shippingFee: number;
+  freeShippingApplied: boolean;
+  giftsIncluded: OrderGiftAttachment[];
+  delivery: DeliveryDetails;
+  mpesaCode: string;
   createdAt: string;
   fulfilledAt?: string;
 }
@@ -450,6 +515,9 @@ export interface AppState {
   campaignSettings?: CampaignSettings;
   giftCatalog?: GiftCatalogItem[];
   orders?: OrderRecord[];
+  myPurchases?: OrderRecord[];
+  cart?: CartItem[];
+  savedDelivery?: DeliveryDetails | null;
   tickerItems?: TickerItem[];
   tickerSettings?: TickerSettings;
   verifiedShops?: string[];

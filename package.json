@@ -14,7 +14,7 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "migrate": "tsx server/migrate.ts",
-    "test": "tsx --test server/promotions.test.ts server/ticker.test.ts server/adminAuth.test.ts"
+    "test": "tsx --test server/promotions.test.ts server/ticker.test.ts server/adminAuth.test.ts server/directBuy.test.ts server/productCardActions.test.ts"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",

@@ -6,6 +6,8 @@ import { DEFAULT_TICKER_SETTINGS } from '../shared/ticker.ts';
 import type {
   AdminAuditEntry,
   CampaignSettings,
+  CartItem,
+  DeliveryDetails,
   GiftCatalogItem,
   OrderRecord,
   TickerItem,
@@ -20,6 +22,8 @@ export interface MigratableServerDb {
   tickerItems?: TickerItem[];
   tickerSettings?: TickerSettings;
   adminAuditLog?: AdminAuditEntry[];
+  cartByUser?: Record<string, CartItem[]>;
+  deliveryProfileByUser?: Record<string, DeliveryDetails>;
   migrationsApplied?: string[];
 }
 
@@ -29,6 +33,7 @@ export const ADDITIVE_MIGRATION_IDS = [
   '2026_12_03_03_add_orders_ledger',
   '2026_12_03_04_add_promotions_ticker',
   '2026_12_04_01_add_admin_security_audit_log',
+  '2026_12_08_01_add_direct_buy_carts_and_delivery',
 ] as const;
 
 /**
@@ -83,6 +88,18 @@ export function applyAdditiveMigrations<T extends MigratableServerDb>(
     appliedNow.push(ADDITIVE_MIGRATION_IDS[4]);
   }
   applied.add(ADDITIVE_MIGRATION_IDS[4]);
+
+  // Migration 6: Multi-item Direct Buy carts and saved user delivery profiles
+  if (!db.cartByUser || typeof db.cartByUser !== 'object' || !db.deliveryProfileByUser || typeof db.deliveryProfileByUser !== 'object') {
+    if (!db.cartByUser || typeof db.cartByUser !== 'object') {
+      db.cartByUser = {};
+    }
+    if (!db.deliveryProfileByUser || typeof db.deliveryProfileByUser !== 'object') {
+      db.deliveryProfileByUser = {};
+    }
+    appliedNow.push(ADDITIVE_MIGRATION_IDS[5]);
+  }
+  applied.add(ADDITIVE_MIGRATION_IDS[5]);
 
   db.migrationsApplied = Array.from(applied);
   return { db, appliedNow };

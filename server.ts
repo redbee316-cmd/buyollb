@@ -9,6 +9,7 @@ import type { NextFunction, Request, Response } from 'express';
 import type {
   AiInquiry,
   CampaignSettings,
+  CartItem,
   GiftCatalogItem,
   GroupMember,
   Product,
@@ -16,7 +17,14 @@ import type {
   Role,
 } from './src/types/buyoll.ts';
 import { askProductAdvisor } from './server/gemini.ts';
-import { CheckoutError, executeDirectOrderCheckout, executeOrderDecision } from './server/checkout.ts';
+import {
+  CheckoutError,
+  executeDirectOrderCheckout,
+  executeMultiMerchantCartCheckout,
+  executeOrderDecision,
+  lookupGuestOrderStatus,
+} from './server/checkout.ts';
+import { validateDirectBuyProductConfig } from './shared/directBuy.ts';
 import { DisbursementError, executeDirectLoanDisbursement } from './server/disbursement.ts';
 import {
   DEFAULT_CAMPAIGN_SETTINGS,
@@ -1663,6 +1671,17 @@ export async function createBuyollApp(options?: { attachFrontend?: boolean }) {
         return;
       }
 
+      const directBuyRes = validateDirectBuyProductConfig(p, {
+        bulkTiers: req.body?.bulkTiers,
+        moq: req.body?.moq,
+        maxOrderQty: req.body?.maxOrderQty,
+        allowCampaignTierStack: req.body?.allowCampaignTierStack,
+      });
+      if (directBuyRes.error) {
+        res.status(400).json({ error: directBuyRes.error });
+        return;
+      }
+
       const newProduct: Product = {
         id: newProductId,
         n,
@@ -1684,6 +1703,12 @@ export async function createBuyollApp(options?: { attachFrontend?: boolean }) {
         ...(optRes.freeShipping !== undefined ? { freeShipping: optRes.freeShipping } : {}),
         ...(optRes.freeGift !== undefined ? { freeGift: optRes.freeGift } : {}),
         ...(optRes.campaigns !== undefined ? { campaigns: optRes.campaigns } : {}),
+        ...(directBuyRes.bulkTiers ? { bulkTiers: directBuyRes.bulkTiers } : {}),
+        ...(directBuyRes.moq ? { moq: directBuyRes.moq } : {}),
+        ...(directBuyRes.maxOrderQty ? { maxOrderQty: directBuyRes.maxOrderQty } : {}),
+        ...(directBuyRes.allowCampaignTierStack
+          ? { allowCampaignTierStack: directBuyRes.allowCampaignTierStack }
+          : {}),
         g: buildGroupsList(),
       };
 
@@ -1781,6 +1806,25 @@ export async function createBuyollApp(options?: { attachFrontend?: boolean }) {
         return;
       }
 
+      const hasDirectBuyInput =
+        req.body?.bulkTiers !== undefined ||
+        req.body?.moq !== undefined ||
+        req.body?.maxOrderQty !== undefined ||
+        req.body?.allowCampaignTierStack !== undefined;
+      const directBuyRes = hasDirectBuyInput
+        ? validateDirectBuyProductConfig(product.p, {
+            bulkTiers: req.body?.bulkTiers,
+            moq: req.body?.moq !== undefined ? req.body.moq : product.moq,
+            maxOrderQty:
+              req.body?.maxOrderQty !== undefined ? req.body.maxOrderQty : product.maxOrderQty,
+            allowCampaignTierStack: req.body?.allowCampaignTierStack,
+          })
+        : {};
+      if (directBuyRes.error) {
+        res.status(400).json({ error: directBuyRes.error });
+        return;
+      }
+
       if (optRes.freeShipping !== undefined) {
         product.freeShipping = optRes.freeShipping;
       }
@@ -1789,6 +1833,34 @@ export async function createBuyollApp(options?: { attachFrontend?: boolean }) {
       }
       if (optRes.campaigns !== undefined) {
         product.campaigns = optRes.campaigns;
+      }
+      if (req.body?.bulkTiers !== undefined) {
+        if (directBuyRes.bulkTiers && directBuyRes.bulkTiers.length > 0) {
+          product.bulkTiers = directBuyRes.bulkTiers;
+        } else {
+          delete product.bulkTiers;
+        }
+      }
+      if (req.body?.moq !== undefined) {
+        if (directBuyRes.moq) {
+          product.moq = directBuyRes.moq;
+        } else {
+          delete product.moq;
+        }
+      }
+      if (req.body?.maxOrderQty !== undefined) {
+        if (directBuyRes.maxOrderQty) {
+          product.maxOrderQty = directBuyRes.maxOrderQty;
+        } else {
+          delete product.maxOrderQty;
+        }
+      }
+      if (req.body?.allowCampaignTierStack !== undefined) {
+        if (directBuyRes.allowCampaignTierStack) {
+          product.allowCampaignTierStack = true;
+        } else {
+          delete product.allowCampaignTierStack;
+        }
       }
 
       saveDb();
@@ -2772,12 +2844,108 @@ export async function createBuyollApp(options?: { attachFrontend?: boolean }) {
     res.json({ state: buildClientState(db, session) });
   });
 
-  // ---------- DIRECT CHECKOUT ORDERS (SERVER-COMPUTED SHIPPING, GIFTS & CAMPAIGNS) ----------
+  // ---------- CART SYNC & DIRECT BUY CHECKOUT (AUTHENTICATED + GUEST) ----------
+
+  function createGuestChallenge(): { question: string; challengeToken: string } {
+    const a = 2 + Math.floor(Math.random() * 8);
+    const b = 1 + Math.floor(Math.random() * 9);
+    const payload = Buffer.from(
+      JSON.stringify({
+        sum: a + b,
+        exp: Date.now() + 15 * 60 * 1000,
+        nonce: crypto.randomBytes(6).toString('hex'),
+      })
+    ).toString('base64url');
+    const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+    return {
+      question: `Quick check: What is ${a} + ${b}?`,
+      challengeToken: `${payload}.${sig}`,
+    };
+  }
+
+  function verifyGuestChallenge(token: unknown, answer: unknown): boolean {
+    if (typeof token !== 'string' || !token.includes('.')) return false;
+    const [payload, sig] = token.split('.');
+    if (!payload || !sig) return false;
+    const expectedSig = crypto
+      .createHmac('sha256', SESSION_SECRET)
+      .update(payload)
+      .digest('base64url');
+    const aBuf = Buffer.from(sig);
+    const bBuf = Buffer.from(expectedSig);
+    if (aBuf.length !== bBuf.length || !crypto.timingSafeEqual(aBuf, bBuf)) return false;
+    try {
+      const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+        sum: number;
+        exp: number;
+      };
+      if (!parsed.exp || Date.now() > parsed.exp) return false;
+      const numericAnswer = Number(String(answer ?? '').trim());
+      return Number.isFinite(numericAnswer) && numericAnswer === parsed.sum;
+    } catch {
+      return false;
+    }
+  }
+
+  app.get(
+    '/api/cart',
+    requireAuth,
+    requireRole('member', 'merchant', 'lender'),
+    (req: AuthedRequest, res) => {
+      const db = getDb();
+      const session = req.session!;
+      const cart = (db.cartByUser || {})[session.userId] || [];
+      res.json({ cart, state: buildClientState(db, session) });
+    }
+  );
+
+  app.put(
+    '/api/cart',
+    requireAuth,
+    requireRole('member', 'merchant', 'lender'),
+    (req: AuthedRequest, res) => {
+      const db = getDb();
+      const session = req.session!;
+      const incoming = Array.isArray(req.body?.items) ? req.body.items : [];
+      const shouldMerge = Boolean(req.body?.merge);
+      db.cartByUser = db.cartByUser || {};
+      const existing = shouldMerge ? db.cartByUser[session.userId] || [] : [];
+
+      const byProductId = new Map<number, CartItem>();
+      for (const item of existing) {
+        if (item && Number.isFinite(item.productId) && item.quantity > 0) {
+          byProductId.set(item.productId, { ...item });
+        }
+      }
+
+      for (const raw of incoming) {
+        const pid = Number(raw?.productId);
+        const qty = Math.floor(Number(raw?.quantity) || 0);
+        if (!Number.isFinite(pid) || pid <= 0 || qty < 1) continue;
+        const product = db.products.find((p) => p.id === pid);
+        const prev = byProductId.get(pid);
+        const nextQty = Math.min(100000, (prev ? prev.quantity : 0) + qty);
+        const rawUnit = Number(raw?.unitPriceWhenAdded);
+        const fallbackUnit = product ? product.p : 0;
+        byProductId.set(pid, {
+          productId: pid,
+          quantity: prev ? nextQty : Math.min(100000, qty),
+          addedAt: prev?.addedAt || (typeof raw?.addedAt === 'string' ? raw.addedAt : new Date().toISOString()),
+          unitPriceWhenAdded:
+            Number.isFinite(rawUnit) && rawUnit > 0 ? rawUnit : prev?.unitPriceWhenAdded || fallbackUnit,
+        });
+      }
+
+      db.cartByUser[session.userId] = Array.from(byProductId.values());
+      saveDb();
+      res.json({ cart: db.cartByUser[session.userId], state: buildClientState(db, session) });
+    }
+  );
 
   app.post(
     '/api/orders/checkout',
     requireAuth,
-    requireRole('member'),
+    requireRole('member', 'merchant', 'lender'),
     (req: AuthedRequest, res) => {
       const db = getDb();
       const session = req.session!;
@@ -2791,11 +2959,22 @@ export async function createBuyollApp(options?: { attachFrontend?: boolean }) {
         const result = executeDirectOrderCheckout(db, {
           userId: session.userId,
           buyerName: session.name,
+          actorRole: session.role,
+          actorMerchantName: session.merchantName || session.name,
           productId: Number(req.body?.productId),
           quantity: Number(req.body?.quantity) || 1,
-          country: typeof req.body?.country === 'string' ? req.body.country : 'Kenya',
-          payMethod: req.body?.payMethod === 'mpesa' ? 'mpesa' : 'wallet',
+          country:
+            typeof req.body?.delivery?.country === 'string'
+              ? req.body.delivery.country
+              : typeof req.body?.country === 'string'
+                ? req.body.country
+                : 'Kenya',
+          payMethod: req.body?.payMethod === 'wallet' ? 'wallet' : 'mpesa',
           code: typeof req.body?.code === 'string' ? req.body.code : '',
+          orderNumber:
+            typeof req.body?.orderNumber === 'string' ? req.body.orderNumber : undefined,
+          delivery: req.body?.delivery,
+          requireDelivery: true,
           idempotencyKey: rawIdem,
         });
         if (!result.idempotentReplay) {
@@ -2811,6 +2990,193 @@ export async function createBuyollApp(options?: { attachFrontend?: boolean }) {
       }
     }
   );
+
+  app.post(
+    '/api/orders/cart-checkout',
+    requireAuth,
+    requireRole('member', 'merchant', 'lender'),
+    (req: AuthedRequest, res) => {
+      const db = getDb();
+      const session = req.session!;
+      const rawIdem =
+        typeof req.headers['idempotency-key'] === 'string'
+          ? req.headers['idempotency-key']
+          : typeof req.body?.idempotencyKey === 'string'
+            ? req.body.idempotencyKey
+            : undefined;
+      try {
+        const result = executeMultiMerchantCartCheckout(db, {
+          userId: session.userId,
+          buyerName: session.name,
+          actorRole: session.role,
+          actorMerchantName: session.merchantName || session.name,
+          items: Array.isArray(req.body?.items) ? req.body.items : [],
+          delivery: req.body?.delivery || {},
+          payMethod: req.body?.payMethod === 'wallet' ? 'wallet' : 'mpesa',
+          merchantPayments: Array.isArray(req.body?.merchantPayments)
+            ? req.body.merchantPayments
+            : [],
+          idempotencyKey: rawIdem,
+          clearServerCart: true,
+        });
+        if (!result.idempotentReplay) {
+          for (const ord of result.orders) {
+            broadcastRealtimeUpdate('order_created', { orderId: ord.id });
+          }
+        }
+        res.json({
+          orders: result.orders,
+          batchId: result.batchId,
+          state: buildClientState(db, session),
+        });
+      } catch (err) {
+        if (err instanceof CheckoutError) {
+          res.status(err.status).json({ error: err.message });
+          return;
+        }
+        throw err;
+      }
+    }
+  );
+
+  app.get('/api/orders/guest-challenge', (req, res) => {
+    const ip = getClientIp(req);
+    const retryAfter = checkRateLimit(`guest-challenge:${ip}`, 30, 60 * 1000);
+    if (retryAfter > 0) {
+      res.status(429).json({
+        error: `Too many requests. Please wait ${retryAfter}s before trying again.`,
+      });
+      return;
+    }
+    res.json(createGuestChallenge());
+  });
+
+  app.post('/api/orders/guest-checkout', (req, res) => {
+    const ip = getClientIp(req);
+    const retryAfter = checkRateLimit(`guest-checkout:${ip}`, 10, 60 * 1000);
+    if (retryAfter > 0) {
+      res.status(429).json({
+        error: `Too many guest checkout attempts. Please wait ${retryAfter}s and try again.`,
+      });
+      return;
+    }
+    if (typeof req.body?.website === 'string' && req.body.website.trim().length > 0) {
+      res.status(400).json({ error: 'Invalid submission detected.' });
+      return;
+    }
+    if (!verifyGuestChallenge(req.body?.challengeToken, req.body?.challengeAnswer)) {
+      res.status(400).json({
+        error: 'Security check answer is incorrect or expired. Refresh the check and try again.',
+      });
+      return;
+    }
+
+    const db = getDb();
+    const rawIdem =
+      typeof req.headers['idempotency-key'] === 'string'
+        ? req.headers['idempotency-key']
+        : typeof req.body?.idempotencyKey === 'string'
+          ? req.body.idempotencyKey
+          : undefined;
+
+    const itemsInput =
+      Array.isArray(req.body?.items) && req.body.items.length > 0
+        ? req.body.items
+        : req.body?.productId
+          ? [{ productId: Number(req.body.productId), quantity: Number(req.body.quantity) || 1 }]
+          : [];
+
+    let merchantPayments = Array.isArray(req.body?.merchantPayments)
+      ? req.body.merchantPayments
+      : [];
+    if (merchantPayments.length === 0 && req.body?.productId && typeof req.body?.code === 'string') {
+      const prod = db.products.find((p) => p.id === Number(req.body.productId));
+      if (prod) {
+        merchantPayments = [
+          {
+            merchant: prod.m,
+            orderNumber:
+              typeof req.body?.orderNumber === 'string' ? req.body.orderNumber : undefined,
+            mpesaCode: req.body.code,
+          },
+        ];
+      }
+    }
+
+    try {
+      const result = executeMultiMerchantCartCheckout(db, {
+        userId: 'guest',
+        buyerName:
+          typeof req.body?.delivery?.fullName === 'string'
+            ? req.body.delivery.fullName
+            : 'Guest Buyer',
+        actorRole: 'guest',
+        isGuest: true,
+        items: itemsInput,
+        delivery: req.body?.delivery || {},
+        payMethod: 'mpesa',
+        merchantPayments,
+        idempotencyKey: rawIdem,
+        clearServerCart: false,
+      });
+
+      if (!result.idempotentReplay) {
+        for (const ord of result.orders) {
+          broadcastRealtimeUpdate('order_created', { orderId: ord.id });
+        }
+      }
+
+      const receipts = result.orders.map((ord) => ({
+        orderNumber: ord.orderNumber || ord.code,
+        merchant: ord.merchant,
+        till: ord.till,
+        status: ord.status,
+        country: ord.country,
+        items: ord.items || [],
+        totalPaid: ord.totalPaid,
+        shippingFee: ord.shippingFee,
+        freeShippingApplied: ord.freeShippingApplied,
+        giftsIncluded: ord.giftsIncluded || (ord.giftIncluded ? [ord.giftIncluded] : []),
+        delivery: ord.delivery,
+        mpesaCode: ord.code,
+        createdAt: ord.createdAt,
+        fulfilledAt: ord.fulfilledAt,
+      }));
+
+      res.json({ batchId: result.batchId, orders: receipts });
+    } catch (err) {
+      if (err instanceof CheckoutError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      throw err;
+    }
+  });
+
+  app.post('/api/orders/guest-status', (req, res) => {
+    const ip = getClientIp(req);
+    const retryAfter = checkRateLimit(`guest-status:${ip}`, 25, 60 * 1000);
+    if (retryAfter > 0) {
+      res.status(429).json({
+        error: `Too many lookups. Please wait ${retryAfter}s and try again.`,
+      });
+      return;
+    }
+    const orderNumber = typeof req.body?.orderNumber === 'string' ? req.body.orderNumber.trim() : '';
+    const phone = typeof req.body?.phone === 'string' ? req.body.phone.trim() : '';
+    if (!orderNumber || !phone) {
+      res.status(400).json({ error: 'Enter both your Order Number and Delivery Phone Number.' });
+      return;
+    }
+    const receipt = lookupGuestOrderStatus(getDb(), orderNumber, phone);
+    if (!receipt) {
+      res.status(404).json({
+        error: 'No Direct Buy order matched that order number and phone number.',
+      });
+      return;
+    }
+    res.json({ receipt });
+  });
 
   app.post(
     '/api/orders/:id/decide',

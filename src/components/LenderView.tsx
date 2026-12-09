@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { getOrderStatusLabel } from '../../shared/directBuy';
 import type { AppState, LoanRequest, Tab, UserSettings } from '../types/buyoll';
 import { K, ME } from '../utils/format';
 import type { AuthModalMode } from './LoginView';
@@ -259,6 +260,9 @@ export const LenderView: React.FC<LenderViewProps> = ({
           <button type="button" className="btn y sm" onClick={() => onGo('wallet')}>
             👛 Open Private Wallet
           </button>
+          <button type="button" className="btn o sm" onClick={() => onGo('home', 'shop')}>
+            🛍️ Shop &amp; Direct Buy
+          </button>
           <button type="button" className="btn o sm" onClick={() => onGo('wishlist')}>
             ❤️ Wishlist ({wishlistCount})
           </button>
@@ -267,6 +271,28 @@ export const LenderView: React.FC<LenderViewProps> = ({
           </button>
         </div>
       </div>
+
+      {(state.orders || []).length > 0 && (
+        <div className="card" style={{ marginTop: '8px' }}>
+          <h3 style={{ marginBottom: '6px' }}>
+            📦 My Direct Buy Orders ({(state.orders || []).length})
+          </h3>
+          {(state.orders || []).map((ord) => (
+            <div key={ord.id} className="card" style={{ margin: '6px 0', background: '#fafafa' }}>
+              <div className="row sp" style={{ flexWrap: 'wrap', gap: '6px' }}>
+                <b>
+                  {ord.orderNumber || ord.code} · {ord.productName} × {ord.quantity}
+                </b>
+                <span className="bd p">{getOrderStatusLabel(ord.status)}</span>
+              </div>
+              <div className="mu" style={{ marginTop: '3px' }}>
+                Merchant: <b>{ord.merchant}</b> (Till {ord.till}) · M-Pesa Code: <b>{ord.code}</b> ·
+                Total: <b>{K(ord.totalPaid)}</b>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
 
       {myPipeline.length > 0 && (
         <>

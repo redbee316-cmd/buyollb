@@ -7,17 +7,34 @@ import {
   evaluateFreeGift,
   evaluateFreeShipping,
 } from '../../shared/promotions';
+import {
+  formatBulkTierRange,
+  generateOrderReference,
+  getCountryPhonePlaceholder,
+  getEffectiveMaxOrderQty,
+  getEffectiveMoq,
+  getNextBulkTierHint,
+  getOrderStatusLabel,
+  resolveDirectBuyUnitPrice,
+  validateDeliveryDetails,
+  validateMpesaCodeFormat,
+} from '../../shared/directBuy';
 import { LN, PL, PROMO_TIERS, type PromoTierId } from '../utils/defaults';
+import { saveGuestOrderRef } from '../utils/cartStorage';
 import type {
+  BulkPriceTier,
   CampaignSettings,
+  DeliveryDetails,
   FreeGiftConfig,
   FreeShippingConfig,
   GiftCatalogItem,
+  GuestOrderReceipt,
   LenderInfo,
   MyGroupEntry,
   NotificationItem,
   Product,
   ProductCampaignsConfig,
+  Role,
 } from '../types/buyoll';
 import { CATS, K, inst } from '../utils/format';
 import type { PriceAlert } from '../utils/priceAlerts';
@@ -36,7 +53,7 @@ export type ActiveModal =
   | { type: 'loan'; lenderId: number; pid?: number; gn?: string }
   | { type: 'upload' }
   | { type: 'editPromos'; pid: number }
-  | { type: 'checkout'; pid: number }
+  | { type: 'checkout'; pid: number; initialQty?: number }
   | { type: 'subscribe' }
   | { type: 'promote'; pid: number }
   | { type: 'declineDeposit'; id: number }
@@ -46,6 +63,7 @@ export type ActiveModal =
 interface ModalsProps {
   modal: ActiveModal;
   onClose: () => void;
+  userRole?: Role | null;
   isGuest?: boolean;
   onGoToProfile?: () => void;
   tillGlobal: string;
@@ -54,6 +72,7 @@ interface ModalsProps {
   loanCredit?: number;
   memberName?: string;
   memberCode?: string;
+  savedDelivery?: DeliveryDetails | null;
   notifications: NotificationItem[];
   products: Product[];
   myGroups: MyGroupEntry[];
@@ -96,6 +115,10 @@ interface ModalsProps {
     freeShipping?: FreeShippingConfig | null;
     freeGift?: FreeGiftConfig | null;
     campaigns?: ProductCampaignsConfig | null;
+    bulkTiers?: BulkPriceTier[] | null;
+    moq?: number | null;
+    maxOrderQty?: number | null;
+    allowCampaignTierStack?: boolean | null;
   }) => Promise<string | void>;
   onSubmitProductPromos?: (pid: number, payload: ProductPromosDraft) => Promise<string | void>;
   onSubmitCheckout?: (
@@ -105,9 +128,13 @@ interface ModalsProps {
       country: string;
       payMethod: 'wallet' | 'mpesa';
       code?: string;
+      orderNumber?: string;
+      delivery?: DeliveryDetails;
     },
     idempotencyKey?: string
   ) => Promise<string | void>;
+  onGuestOrderPlaced?: (receipt: GuestOrderReceipt) => void;
+  onOpenTrackOrder?: () => void;
   campaignSettings?: CampaignSettings;
   giftCatalog?: GiftCatalogItem[];
   onSubmitSubscribe: (planIndex: number) => Promise<string | void>;
@@ -126,6 +153,7 @@ interface ModalsProps {
 export const Modals: React.FC<ModalsProps> = ({
   modal,
   onClose,
+  userRole = null,
   isGuest = false,
   onGoToProfile,
   tillGlobal,
@@ -134,6 +162,7 @@ export const Modals: React.FC<ModalsProps> = ({
   loanCredit = 0,
   memberName = '',
   memberCode = '',
+  savedDelivery = null,
   notifications,
   products,
   myGroups,
@@ -146,6 +175,8 @@ export const Modals: React.FC<ModalsProps> = ({
   onSubmitUpload,
   onSubmitProductPromos,
   onSubmitCheckout,
+  onGuestOrderPlaced,
+  onOpenTrackOrder,
   campaignSettings = DEFAULT_CAMPAIGN_SETTINGS,
   giftCatalog = DEFAULT_GIFT_CATALOG,
   onSubmitSubscribe,
@@ -203,9 +234,21 @@ export const Modals: React.FC<ModalsProps> = ({
 
   const [coQty, setCoQty] = useState('1');
   const [coCountry, setCoCountry] = useState<string>('Kenya');
-  const [coPayMethod, setCoPayMethod] = useState<'wallet' | 'mpesa'>('wallet');
+  const [coFullName, setCoFullName] = useState('');
+  const [coPhone, setCoPhone] = useState('');
+  const [coTown, setCoTown] = useState('');
+  const [coStreet, setCoStreet] = useState('');
+  const [coOrderNumber, setCoOrderNumber] = useState('');
+  const [coPayMethod, setCoPayMethod] = useState<'wallet' | 'mpesa'>('mpesa');
   const [coCode, setCoCode] = useState('');
   const [coSubmitting, setCoSubmitting] = useState(false);
+  const [coGuestChallenge, setCoGuestChallenge] = useState<{
+    question: string;
+    challengeToken: string;
+  } | null>(null);
+  const [coChallengeAnswer, setCoChallengeAnswer] = useState('');
+  const [coWebsiteTrap, setCoWebsiteTrap] = useState('');
+  const [coGuestReceipt, setCoGuestReceipt] = useState<GuestOrderReceipt | null>(null);
 
   const [decReason, setDecReason] = useState('');
 
@@ -266,17 +309,36 @@ export const Modals: React.FC<ModalsProps> = ({
     }
     setSavingPromos(false);
     if (modal?.type === 'checkout') {
-      setCoQty('1');
-      setCoCountry('Kenya');
-      setCoCode('');
-      const personal = Math.max(0, memberWallet - loanCredit);
       const p = products.find((x) => x.id === modal.pid);
-      const unit = p ? (p.effectivePrice ?? p.p) : 0;
-      setCoPayMethod(personal >= unit && unit > 0 ? 'wallet' : 'mpesa');
+      const moq = p ? getEffectiveMoq(p) : 1;
+      const maxQ = p ? Math.max(1, getEffectiveMaxOrderQty(p)) : 50;
+      const startQty = modal.initialQty
+        ? Math.max(moq, Math.min(maxQ, modal.initialQty))
+        : moq;
+      setCoQty(String(startQty));
+      setCoCountry(savedDelivery?.country || 'Kenya');
+      setCoFullName(savedDelivery?.fullName || (!isGuest ? memberName : '') || '');
+      setCoPhone(savedDelivery?.phone || '');
+      setCoTown(savedDelivery?.town || '');
+      setCoStreet(savedDelivery?.street || '');
+      setCoOrderNumber(generateOrderReference('BYL'));
+      setCoCode('');
+      setCoPayMethod('mpesa');
+      setCoChallengeAnswer('');
+      setCoWebsiteTrap('');
+      setCoGuestReceipt(null);
+      if (isGuest) {
+        api
+          .getGuestChallenge()
+          .then((res) => setCoGuestChallenge(res))
+          .catch(() => setCoGuestChallenge(null));
+      } else {
+        setCoGuestChallenge(null);
+      }
     }
     setCoSubmitting(false);
     setDecReason('');
-  }, [modal, memberWallet, loanCredit, memberName, memberCode, myGroups, products]);
+  }, [modal, memberWallet, loanCredit, memberName, memberCode, myGroups, products, isGuest, savedDelivery]);
 
   if (!modal) return null;
 
@@ -1162,6 +1224,10 @@ export const Modals: React.FC<ModalsProps> = ({
                   freeShipping: upPromosDraft.freeShipping,
                   freeGift: upPromosDraft.freeGift,
                   campaigns: upPromosDraft.campaigns,
+                  bulkTiers: upPromosDraft.bulkTiers ?? null,
+                  moq: upPromosDraft.moq ?? null,
+                  maxOrderQty: upPromosDraft.maxOrderQty ?? null,
+                  allowCampaignTierStack: upPromosDraft.allowCampaignTierStack ?? null,
                 });
                 if (err) {
                   onToast(err);
@@ -1228,9 +1294,63 @@ export const Modals: React.FC<ModalsProps> = ({
       case 'checkout': {
         const p = products.find((x) => x.id === modal.pid);
         if (!p) return null;
-        const maxQty = Math.max(1, Math.min(50, p.stock || 1));
-        const qty = Math.max(1, Math.min(maxQty, Math.floor(Number(coQty) || 1)));
-        const unitPrice = p.effectivePrice ?? p.p;
+
+        if (coGuestReceipt) {
+          return (
+            <>
+              <div className="row sp" style={{ marginBottom: '6px' }}>
+                <h3>✅ Direct Buy Order Submitted</h3>
+                <button type="button" className="btn o sm" onClick={onClose}>
+                  ✕
+                </button>
+              </div>
+              <div className="card" style={{ background: '#f0fdf4', borderColor: '#86efac' }}>
+                <div className="row sp">
+                  <b>{coGuestReceipt.orderNumber}</b>
+                  <span className="bd p">{getOrderStatusLabel(coGuestReceipt.status)}</span>
+                </div>
+                <div className="mu" style={{ marginTop: '6px', color: '#166534' }}>
+                  Merchant: <b>{coGuestReceipt.merchant}</b> · Till: <b>{coGuestReceipt.till}</b>
+                  <br />
+                  M-Pesa Code: <b>{coGuestReceipt.mpesaCode}</b> · Total:{' '}
+                  <b>{K(coGuestReceipt.totalPaid)}</b>
+                  <br />
+                  Deliver to: {coGuestReceipt.delivery.fullName} ({coGuestReceipt.delivery.phone}) ·{' '}
+                  {coGuestReceipt.delivery.street}, {coGuestReceipt.delivery.town},{' '}
+                  {coGuestReceipt.delivery.country}
+                </div>
+              </div>
+              <p className="mu">
+                Save your Order Number <b>{coGuestReceipt.orderNumber}</b> so you can check order
+                status anytime without an account.
+              </p>
+              <div className="row" style={{ gap: '8px', marginTop: '8px' }}>
+                {onOpenTrackOrder && (
+                  <button
+                    type="button"
+                    className="btn o sm"
+                    style={{ flex: 1 }}
+                    onClick={() => {
+                      onClose();
+                      onOpenTrackOrder();
+                    }}
+                  >
+                    📦 Track Order
+                  </button>
+                )}
+                <button type="button" className="btn y sm" style={{ flex: 1 }} onClick={onClose}>
+                  Done
+                </button>
+              </div>
+            </>
+          );
+        }
+
+        const moq = getEffectiveMoq(p);
+        const maxQty = Math.max(moq, getEffectiveMaxOrderQty(p));
+        const qty = Math.max(moq, Math.min(maxQty, Math.floor(Number(coQty) || moq)));
+        const priceRes = resolveDirectBuyUnitPrice(p, qty, campaignSettings);
+        const unitPrice = priceRes.unitPrice;
         const subtotal = unitPrice * qty;
         const shipEval = evaluateFreeShipping(p, {
           orderAmount: subtotal,
@@ -1239,13 +1359,18 @@ export const Modals: React.FC<ModalsProps> = ({
         });
         const total = subtotal + shipEval.shippingFee;
         const giftEval = evaluateFreeGift(p);
-        const personalWallet = Math.max(0, memberWallet - loanCredit);
-        const canAffordPersonal = personalWallet >= total;
+        const nextTier = getNextBulkTierHint(p, qty);
+        const isMemberAccount = !isGuest && userRole === 'member';
+        const personalWallet = isMemberAccount ? Math.max(0, memberWallet - loanCredit) : 0;
+        const canAffordPersonal = isMemberAccount && personalWallet >= total;
+        const effectivePayMethod: 'mpesa' | 'wallet' =
+          isMemberAccount && coPayMethod === 'wallet' ? 'wallet' : 'mpesa';
+        const orderRef = coOrderNumber || generateOrderReference('BYL');
 
         return (
           <>
             <div className="row sp" style={{ marginBottom: '6px' }}>
-              <h3>🛍️ Direct Order Checkout</h3>
+              <h3>🛍️ Direct Buy Checkout</h3>
               <button type="button" className="btn o sm" onClick={onClose}>
                 ✕
               </button>
@@ -1253,30 +1378,73 @@ export const Modals: React.FC<ModalsProps> = ({
             <div className="card" style={{ margin: '4px 0 8px', background: '#fffaf5', borderColor: '#fed7aa' }}>
               <b>{p.n}</b>
               <div className="mu">
-                Store: <b>{p.m}</b> · Till: <b>{p.till}</b> · {p.stock} in stock
+                Store: <b>{p.m}</b> · Till/Paybill: <b>{p.till}</b> · {p.stock} in stock
+                {moq > 1 ? ` · MOQ ${moq}` : ''}
               </div>
               <div style={{ marginTop: '4px' }}>
                 <b className="price" style={{ fontSize: '18px' }}>
                   {K(unitPrice)}
                 </b>
-                {unitPrice < p.p && <span className="old">{K(p.p)}</span>}
-                {p.activeCampaign && (
+                <span className="mu"> / unit</span>
+                {priceRes.originalUnitPrice > unitPrice && (
+                  <span className="old" style={{ marginLeft: '6px' }}>
+                    {K(priceRes.originalUnitPrice)}
+                  </span>
+                )}
+                {priceRes.appliedTier && (
+                  <span className="bd" style={{ marginLeft: '6px' }}>
+                    Bulk {formatBulkTierRange(priceRes.appliedTier)}
+                  </span>
+                )}
+                {priceRes.activeCampaign && (
                   <span
                     className="bd"
                     style={{ marginLeft: '6px', background: '#18181b', color: '#ffd000' }}
                   >
-                    {p.activeCampaign.label} (-{p.activeCampaign.discountPercent}%)
+                    {priceRes.activeCampaign.label} (-{priceRes.activeCampaign.discountPercent}%)
                   </span>
                 )}
               </div>
+              {nextTier && (
+                <div className="mu" style={{ color: '#15803d', marginTop: '4px' }}>
+                  💡 Add {nextTier.unitsNeeded} more for {K(nextTier.unitPrice)}/unit
+                </div>
+              )}
             </div>
 
+            {Array.isArray(p.bulkTiers) && p.bulkTiers.length > 0 && (
+              <div className="card" style={{ margin: '6px 0', background: '#f8fafc' }}>
+                <b style={{ fontSize: '12px' }}>📦 Bulk Wholesale Tiers</b>
+                <div className="row" style={{ gap: '6px', flexWrap: 'wrap', marginTop: '5px' }}>
+                  {p.bulkTiers.map((tier, idx) => {
+                    const active =
+                      priceRes.appliedTier?.minQty === tier.minQty &&
+                      priceRes.appliedTier?.unitPrice === tier.unitPrice;
+                    return (
+                      <button
+                        key={idx}
+                        type="button"
+                        className={`btn sm ${active ? 'y' : 'o'}`}
+                        style={{ fontSize: '11px', padding: '4px 8px' }}
+                        disabled={tier.minQty > p.stock}
+                        onClick={() => setCoQty(String(Math.min(maxQty, Math.max(moq, tier.minQty))))}
+                      >
+                        {formatBulkTierRange(tier)}: {K(tier.unitPrice)}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             <div className="row" style={{ gap: '8px', flexWrap: 'wrap' }}>
-              <div style={{ flex: 1, minWidth: '110px' }}>
-                <label className="mu">Quantity (max {maxQty})</label>
+              <div style={{ flex: 1, minWidth: '120px' }}>
+                <label className="mu">
+                  Quantity ({moq > 1 ? `min ${moq}, ` : ''}max {maxQty})
+                </label>
                 <input
                   type="number"
-                  min={1}
+                  min={moq}
                   max={maxQty}
                   value={coQty}
                   onChange={(e) => setCoQty(e.target.value)}
@@ -1291,6 +1459,46 @@ export const Modals: React.FC<ModalsProps> = ({
                     </option>
                   ))}
                 </select>
+              </div>
+            </div>
+
+            <div className="card" style={{ margin: '6px 0', background: '#fafafa' }}>
+              <b style={{ fontSize: '12.5px' }}>📍 Delivery Details</b>
+              <div className="row" style={{ gap: '8px', flexWrap: 'wrap', marginTop: '4px' }}>
+                <div style={{ flex: 1, minWidth: '140px' }}>
+                  <label className="mu">Recipient Full Name</label>
+                  <input
+                    placeholder="e.g. Amina Hassan"
+                    value={coFullName}
+                    onChange={(e) => setCoFullName(e.target.value)}
+                  />
+                </div>
+                <div style={{ flex: 1, minWidth: '145px' }}>
+                  <label className="mu">Phone ({coCountry})</label>
+                  <input
+                    placeholder={getCountryPhonePlaceholder(coCountry)}
+                    value={coPhone}
+                    onChange={(e) => setCoPhone(e.target.value)}
+                  />
+                </div>
+              </div>
+              <div className="row" style={{ gap: '8px', flexWrap: 'wrap' }}>
+                <div style={{ flex: 1, minWidth: '130px' }}>
+                  <label className="mu">Town / County</label>
+                  <input
+                    placeholder="e.g. Nairobi"
+                    value={coTown}
+                    onChange={(e) => setCoTown(e.target.value)}
+                  />
+                </div>
+                <div style={{ flex: 1, minWidth: '150px' }}>
+                  <label className="mu">Street / Pickup Station</label>
+                  <input
+                    placeholder="e.g. Moi Ave, RNG Plaza"
+                    value={coStreet}
+                    onChange={(e) => setCoStreet(e.target.value)}
+                  />
+                </div>
               </div>
             </div>
 
@@ -1335,7 +1543,7 @@ export const Modals: React.FC<ModalsProps> = ({
                 className="row sp"
                 style={{ marginTop: '6px', paddingTop: '6px', borderTop: '1px solid #e5e7eb' }}
               >
-                <b>Estimated Total</b>
+                <b>Total to Pay</b>
                 <b className="price" style={{ fontSize: '18px' }}>
                   {K(total)}
                 </b>
@@ -1345,30 +1553,46 @@ export const Modals: React.FC<ModalsProps> = ({
               </div>
             </div>
 
-            <div className="row" style={{ gap: '8px', margin: '8px 0' }}>
-              <button
-                type="button"
-                className={`btn sm ${coPayMethod === 'wallet' ? 'y' : 'o'}`}
-                style={{ flex: 1 }}
-                onClick={() => setCoPayMethod('wallet')}
-              >
-                👛 Personal Wallet ({K(personalWallet)})
-              </button>
-              <button
-                type="button"
-                className={`btn sm ${coPayMethod === 'mpesa' ? 'y' : 'o'}`}
-                style={{ flex: 1 }}
-                onClick={() => setCoPayMethod('mpesa')}
-              >
-                📱 M-Pesa Till ({p.till})
-              </button>
-            </div>
+            {isMemberAccount && (
+              <div className="row" style={{ gap: '8px', margin: '8px 0' }}>
+                <button
+                  type="button"
+                  className={`btn sm ${effectivePayMethod === 'mpesa' ? 'y' : 'o'}`}
+                  style={{ flex: 1 }}
+                  onClick={() => setCoPayMethod('mpesa')}
+                >
+                  📱 M-Pesa Till ({p.till})
+                </button>
+                <button
+                  type="button"
+                  className={`btn sm ${effectivePayMethod === 'wallet' ? 'y' : 'o'}`}
+                  style={{ flex: 1 }}
+                  onClick={() => setCoPayMethod('wallet')}
+                >
+                  👛 Personal Wallet ({K(personalWallet)})
+                </button>
+              </div>
+            )}
 
-            {coPayMethod === 'mpesa' && (
+            {isMemberAccount && loanCredit > 0 && (
+              <div className="mu" style={{ color: '#9a3412', marginBottom: '6px' }}>
+                🔒 Lipa Polepole loan credit ({K(loanCredit)}) stays locked to group installments.
+              </div>
+            )}
+
+            {effectivePayMethod === 'mpesa' && (
               <>
-                <label className="mu">
-                  Send <b>{K(total)}</b> to Till <b>{p.till}</b> and enter M-Pesa Code
-                </label>
+                <div
+                  className="card"
+                  style={{ background: '#fff7ed', borderColor: '#fed7aa', margin: '6px 0' }}
+                >
+                  <div className="mu">
+                    Pay <b>{K(total)}</b> by M-Pesa directly to <b>{p.m}</b> Paybill/Till{' '}
+                    <b style={{ color: '#e62e04', fontSize: '15px' }}>{p.till}</b> · Account Ref:{' '}
+                    <b>{orderRef}</b>
+                  </div>
+                </div>
+                <label className="mu">M-Pesa Transaction Code</label>
                 <input
                   placeholder="e.g. QF9387421"
                   value={coCode}
@@ -1377,23 +1601,138 @@ export const Modals: React.FC<ModalsProps> = ({
               </>
             )}
 
+            {isGuest && (
+              <div className="card" style={{ margin: '6px 0', background: '#f8fafc' }}>
+                <b style={{ fontSize: '12px' }}>🛡️ Quick Guest Verification (No Account Needed)</b>
+                <div
+                  style={{
+                    position: 'absolute',
+                    left: '-9999px',
+                    width: '1px',
+                    height: '1px',
+                    overflow: 'hidden',
+                  }}
+                  aria-hidden="true"
+                >
+                  <label>
+                    Website
+                    <input
+                      tabIndex={-1}
+                      autoComplete="off"
+                      value={coWebsiteTrap}
+                      onChange={(e) => setCoWebsiteTrap(e.target.value)}
+                    />
+                  </label>
+                </div>
+                <label className="mu">
+                  {coGuestChallenge?.question || 'Loading quick security question...'}
+                </label>
+                <div className="row" style={{ gap: '6px' }}>
+                  <input
+                    placeholder="Enter answer"
+                    value={coChallengeAnswer}
+                    onChange={(e) => setCoChallengeAnswer(e.target.value)}
+                    style={{ margin: 0 }}
+                  />
+                  <button
+                    type="button"
+                    className="btn o sm"
+                    onClick={() => {
+                      void api
+                        .getGuestChallenge()
+                        .then((r) => setCoGuestChallenge(r))
+                        .catch(() => onToast('Could not refresh question'));
+                    }}
+                  >
+                    ↻
+                  </button>
+                </div>
+              </div>
+            )}
+
             <button
               type="button"
               className="btn y bl"
-              disabled={coSubmitting || (coPayMethod === 'wallet' && !canAffordPersonal)}
+              disabled={coSubmitting || (effectivePayMethod === 'wallet' && !canAffordPersonal)}
               onClick={async () => {
-                if (!onSubmitCheckout) return;
-                if (coPayMethod === 'mpesa' && !coCode.trim()) {
-                  onToast('Enter your M-Pesa transaction code');
+                if (p.stock < moq) {
+                  onToast(`Insufficient stock for MOQ of ${moq}`);
                   return;
                 }
+                const delCheck = validateDeliveryDetails({
+                  fullName: coFullName,
+                  phone: coPhone,
+                  country: coCountry,
+                  town: coTown,
+                  street: coStreet,
+                });
+                if (delCheck.error || !delCheck.delivery) {
+                  onToast(delCheck.error || 'Enter complete delivery details');
+                  return;
+                }
+                const cleanDelivery = delCheck.delivery;
+
+                if (effectivePayMethod === 'mpesa') {
+                  const codeRes = validateMpesaCodeFormat(coCode);
+                  if (!codeRes.valid) {
+                    onToast(codeRes.error || 'Enter a valid M-Pesa transaction code');
+                    return;
+                  }
+                }
+
+                if (isGuest) {
+                  if (!coGuestChallenge?.challengeToken || !coChallengeAnswer.trim()) {
+                    onToast('Please answer the security verification question');
+                    return;
+                  }
+                  setCoSubmitting(true);
+                  try {
+                    const res = await api.guestCheckout({
+                      productId: p.id,
+                      quantity: qty,
+                      delivery: cleanDelivery,
+                      code: coCode.trim().toUpperCase(),
+                      orderNumber: orderRef,
+                      challengeToken: coGuestChallenge.challengeToken,
+                      challengeAnswer: coChallengeAnswer.trim(),
+                      website: coWebsiteTrap,
+                    });
+                    const receipt = res.orders[0];
+                    if (receipt) {
+                      saveGuestOrderRef({
+                        orderNumber: receipt.orderNumber,
+                        phone: cleanDelivery.phone,
+                        merchant: receipt.merchant,
+                        totalPaid: receipt.totalPaid,
+                        createdAt: receipt.createdAt,
+                        receipt,
+                      });
+                      setCoGuestReceipt(receipt);
+                      onGuestOrderPlaced?.(receipt);
+                      onToast(`Order ${receipt.orderNumber} placed!`);
+                    }
+                  } catch (err) {
+                    onToast(err instanceof Error ? err.message : 'Guest checkout failed');
+                    void api
+                      .getGuestChallenge()
+                      .then((r) => setCoGuestChallenge(r))
+                      .catch(() => {});
+                  } finally {
+                    setCoSubmitting(false);
+                  }
+                  return;
+                }
+
+                if (!onSubmitCheckout) return;
                 setCoSubmitting(true);
                 const err = await onSubmitCheckout({
                   productId: p.id,
                   quantity: qty,
-                  country: coCountry,
-                  payMethod: coPayMethod,
-                  code: coPayMethod === 'mpesa' ? coCode.trim().toUpperCase() : undefined,
+                  country: cleanDelivery.country,
+                  payMethod: effectivePayMethod,
+                  code: effectivePayMethod === 'mpesa' ? coCode.trim().toUpperCase() : undefined,
+                  orderNumber: orderRef,
+                  delivery: cleanDelivery,
                 });
                 setCoSubmitting(false);
                 if (err) {
@@ -1405,11 +1744,11 @@ export const Modals: React.FC<ModalsProps> = ({
             >
               {coSubmitting
                 ? 'Processing...'
-                : coPayMethod === 'wallet'
+                : effectivePayMethod === 'wallet'
                   ? canAffordPersonal
                     ? `Pay ${K(total)} from Wallet`
                     : `Insufficient Personal Wallet (${K(total)} needed)`
-                  : `Submit M-Pesa Order (${K(total)})`}
+                  : `Submit Direct Buy Order (${K(total)})`}
             </button>
           </>
         );

@@ -2,10 +2,14 @@ import type {
   AdminAuditEntry,
   AiInquiry,
   AppState,
+  BulkPriceTier,
   CampaignSettings,
+  CartItem,
+  DeliveryDetails,
   FreeGiftConfig,
   FreeShippingConfig,
   GiftCatalogItem,
+  GuestOrderReceipt,
   OrderRecord,
   ProductCampaignsConfig,
   PublicTickerPayload,
@@ -416,6 +420,10 @@ export const api = {
     freeShipping?: FreeShippingConfig | null;
     freeGift?: FreeGiftConfig | null;
     campaigns?: ProductCampaignsConfig | null;
+    bulkTiers?: BulkPriceTier[] | null;
+    moq?: number | null;
+    maxOrderQty?: number | null;
+    allowCampaignTierStack?: boolean | null;
   }) =>
     apiFetch<{ productId: number; state: AppState }>('/api/products', {
       method: 'POST',
@@ -428,6 +436,10 @@ export const api = {
       freeShipping?: FreeShippingConfig | null;
       freeGift?: FreeGiftConfig | null;
       campaigns?: ProductCampaignsConfig | null;
+      bulkTiers?: BulkPriceTier[] | null;
+      moq?: number | null;
+      maxOrderQty?: number | null;
+      allowCampaignTierStack?: boolean | null;
     }
   ) =>
     apiFetch<{ state: AppState }>(`/api/products/${pid}/promotions`, {
@@ -447,6 +459,12 @@ export const api = {
       body: JSON.stringify({ tier }),
     }).then((r) => r.state),
 
+  syncCart: (items: CartItem[], merge = false) =>
+    apiFetch<{ cart: CartItem[]; state: AppState }>('/api/cart', {
+      method: 'PUT',
+      body: JSON.stringify({ items, merge }),
+    }),
+
   checkoutOrder: (
     payload: {
       productId: number;
@@ -454,6 +472,8 @@ export const api = {
       country: string;
       payMethod: 'wallet' | 'mpesa';
       code?: string;
+      orderNumber?: string;
+      delivery?: Partial<DeliveryDetails>;
     },
     idempotencyKey?: string
   ) =>
@@ -461,6 +481,54 @@ export const api = {
       method: 'POST',
       headers: { 'Idempotency-Key': idempotencyKey || createIdempotencyKey() },
       body: JSON.stringify(payload),
+    }),
+
+  checkoutCart: (
+    payload: {
+      items: Array<{ productId: number; quantity: number }>;
+      delivery: DeliveryDetails;
+      payMethod: 'wallet' | 'mpesa';
+      merchantPayments?: Array<{ merchant: string; orderNumber?: string; mpesaCode?: string }>;
+    },
+    idempotencyKey?: string
+  ) =>
+    apiFetch<{ orders: OrderRecord[]; batchId: string; state: AppState }>(
+      '/api/orders/cart-checkout',
+      {
+        method: 'POST',
+        headers: { 'Idempotency-Key': idempotencyKey || createIdempotencyKey() },
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  getGuestChallenge: () =>
+    apiFetch<{ question: string; challengeToken: string }>('/api/orders/guest-challenge'),
+
+  guestCheckout: (
+    payload: {
+      items?: Array<{ productId: number; quantity: number }>;
+      productId?: number;
+      quantity?: number;
+      delivery: DeliveryDetails;
+      merchantPayments?: Array<{ merchant: string; orderNumber?: string; mpesaCode?: string }>;
+      code?: string;
+      orderNumber?: string;
+      challengeToken: string;
+      challengeAnswer: string;
+      website?: string;
+    },
+    idempotencyKey?: string
+  ) =>
+    apiFetch<{ batchId: string; orders: GuestOrderReceipt[] }>('/api/orders/guest-checkout', {
+      method: 'POST',
+      headers: { 'Idempotency-Key': idempotencyKey || createIdempotencyKey() },
+      body: JSON.stringify(payload),
+    }),
+
+  lookupGuestOrder: (orderNumber: string, phone: string) =>
+    apiFetch<{ receipt: GuestOrderReceipt }>('/api/orders/guest-status', {
+      method: 'POST',
+      body: JSON.stringify({ orderNumber, phone }),
     }),
 
   decideOrder: (orderId: string, action: 'approve' | 'decline' | 'fulfill') =>

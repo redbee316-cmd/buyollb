@@ -6,6 +6,7 @@ import { LenderView } from './components/LenderView';
 const AdminView = lazy(() =>
   import('./components/AdminView').then((m) => ({ default: m.AdminView }))
 );
+import { CartDrawer } from './components/CartDrawer';
 import { AuthModalMode, LoginView } from './components/LoginView';
 import { MemberView } from './components/MemberView';
 import { MerchantView } from './components/MerchantView';
@@ -17,6 +18,13 @@ import { ProductAIModal } from './components/ProductAIModal';
 import { resetClientTickerCache, usePublicTicker } from './components/PromotionsTicker';
 import { SearchModal } from './components/SearchModal';
 import { BottomNav, Header } from './components/SharedViews';
+import { DEFAULT_CAMPAIGN_SETTINGS } from '../shared/promotions';
+import {
+  getEffectiveMaxOrderQty,
+  getEffectiveMoq,
+  resolveDirectBuyUnitPrice,
+} from '../shared/directBuy';
+import { loadLocalCart, mergeCartItems, saveLocalCart } from './utils/cartStorage';
 import { defState, type PromoTierId } from './utils/defaults';
 import {
   type PriceAlert,
@@ -29,7 +37,10 @@ import {
 import type { ProductPromosDraft } from './components/PromotionFormFields';
 import type {
   AppState,
+  BulkPriceTier,
   CampaignSettings,
+  CartItem,
+  DeliveryDetails,
   FreeGiftConfig,
   FreeShippingConfig,
   GiftCatalogItem,
@@ -59,6 +70,9 @@ export default function App() {
   const [loggingOut, setLoggingOut] = useState(false);
   const [sessionStatus, setSessionStatus] = useState<'checking' | 'waking' | 'ready'>('checking');
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [cart, setCart] = useState<CartItem[]>(() => loadLocalCart());
+  const [cartDrawerOpen, setCartDrawerOpen] = useState(false);
+  const [cartInitialView, setCartInitialView] = useState<'cart' | 'track'>('cart');
   const [tickerRefreshSeq, setTickerRefreshSeq] = useState(0);
   const [requestedPromoFilter, setRequestedPromoFilter] = useState<{
     filter: 'all' | 'free_shipping' | 'black_friday' | 'cyber_monday';
@@ -110,6 +124,24 @@ export default function App() {
         if (!active) return;
         if (restored) {
           syncServerState(restored);
+          const canCartSync =
+            restored.role === 'member' || restored.role === 'merchant' || restored.role === 'lender';
+          if (canCartSync) {
+            const localGuestCart = loadLocalCart();
+            if (localGuestCart.length > 0) {
+              api
+                .syncCart(localGuestCart, true)
+                .then((res) => {
+                  if (active) {
+                    setCart(res.cart);
+                    saveLocalCart([]);
+                  }
+                })
+                .catch(() => {});
+            } else if (Array.isArray(restored.cart)) {
+              setCart(restored.cart);
+            }
+          }
           return;
         }
       } catch {
@@ -227,6 +259,24 @@ export default function App() {
         cf: keepMemberShopContext ? prev.cf : 'All',
       };
     });
+    const canCartSync =
+      nextState.role === 'member' || nextState.role === 'merchant' || nextState.role === 'lender';
+    if (canCartSync) {
+      const localItems = loadLocalCart();
+      if (localItems.length > 0) {
+        void api
+          .syncCart(localItems, true)
+          .then((res) => {
+            setCart(res.cart);
+            saveLocalCart([]);
+          })
+          .catch(() => {
+            setCart((prev) => mergeCartItems(nextState.cart || [], prev));
+          });
+      } else {
+        setCart(nextState.cart || []);
+      }
+    }
   }, []);
 
   const handleLogout = useCallback(
@@ -255,6 +305,7 @@ export default function App() {
         } else {
           setState({ ...defState(), role: null, name: 'Guest', tab: 'home', view: null, sel: null });
         }
+        setCart(loadLocalCart());
         showToast(allDevices ? 'Logged out from all devices' : 'Logged out');
       } finally {
         setLoggingOut(false);
@@ -735,6 +786,10 @@ export default function App() {
       freeShipping?: FreeShippingConfig | null;
       freeGift?: FreeGiftConfig | null;
       campaigns?: ProductCampaignsConfig | null;
+      bulkTiers?: BulkPriceTier[] | null;
+      moq?: number | null;
+      maxOrderQty?: number | null;
+      allowCampaignTierStack?: boolean | null;
     }): Promise<string | void> => {
       try {
         const res = await api.createProduct(data);
@@ -756,13 +811,101 @@ export default function App() {
       try {
         const next = await api.updateProductPromotions(pid, payload);
         syncServerState(next);
-        showToast('Shipping, gift & campaign settings saved');
+        showToast('Shipping, gift, bulk tiers & campaign settings saved');
       } catch (err) {
         return err instanceof Error ? err.message : 'Could not update promotions';
       }
     },
     [showToast, syncServerState]
   );
+
+  const persistCartItems = useCallback(
+    (nextItems: CartItem[]) => {
+      setCart(nextItems);
+      const canSync =
+        state.role === 'member' || state.role === 'merchant' || state.role === 'lender';
+      if (canSync) {
+        void api.syncCart(nextItems, false).catch(() => {});
+      } else {
+        saveLocalCart(nextItems);
+      }
+    },
+    [state.role]
+  );
+
+  const handleAddToCart = useCallback(
+    (product: Product, requestedQty?: number) => {
+      if (
+        state.role === 'merchant' &&
+        (state.name || '').trim().toLowerCase() === product.m.trim().toLowerCase()
+      ) {
+        showToast('You cannot add products from your own store to cart.');
+        return;
+      }
+      if (product.stock <= 0) {
+        showToast(`${product.n} is currently out of stock.`);
+        return;
+      }
+      const moq = getEffectiveMoq(product);
+      const maxQty = getEffectiveMaxOrderQty(product);
+      if (maxQty < moq) {
+        showToast(`Available stock (${product.stock}) is below MOQ (${moq}).`);
+        return;
+      }
+      const addQty = Math.max(moq, Math.min(maxQty, Math.floor(requestedQty || moq)));
+      const existing = cart.find((item) => item.productId === product.id);
+      const mergedQty = Math.min(maxQty, (existing ? existing.quantity : 0) + addQty);
+      const resolved = resolveDirectBuyUnitPrice(
+        product,
+        mergedQty,
+        state.campaignSettings || DEFAULT_CAMPAIGN_SETTINGS
+      );
+      const nextCart = existing
+        ? cart.map((item) =>
+            item.productId === product.id
+              ? {
+                  ...item,
+                  quantity: mergedQty,
+                  unitPriceWhenAdded: resolved.unitPrice,
+                }
+              : item
+          )
+        : [
+            ...cart,
+            {
+              productId: product.id,
+              quantity: mergedQty,
+              addedAt: new Date().toISOString(),
+              unitPriceWhenAdded: resolved.unitPrice,
+            },
+          ];
+      persistCartItems(nextCart);
+      showToast(`Added ${product.n} (×${addQty}) to Direct Buy Cart`);
+    },
+    [cart, persistCartItems, showToast, state.campaignSettings, state.name, state.role]
+  );
+
+  const handleUpdateCartQty = useCallback(
+    (productId: number, quantity: number) => {
+      const cleanQty = Math.max(1, Math.floor(quantity));
+      const nextCart = cart.map((item) =>
+        item.productId === productId ? { ...item, quantity: cleanQty } : item
+      );
+      persistCartItems(nextCart);
+    },
+    [cart, persistCartItems]
+  );
+
+  const handleRemoveCartItem = useCallback(
+    (productId: number) => {
+      persistCartItems(cart.filter((item) => item.productId !== productId));
+    },
+    [cart, persistCartItems]
+  );
+
+  const handleClearCart = useCallback(() => {
+    persistCartItems([]);
+  }, [persistCartItems]);
 
   const handleCheckoutOrder = useCallback(
     async (
@@ -772,19 +915,22 @@ export default function App() {
         country: string;
         payMethod: 'wallet' | 'mpesa';
         code?: string;
+        orderNumber?: string;
+        delivery?: DeliveryDetails;
       },
       idempotencyKey?: string
     ): Promise<string | void> => {
       try {
         const res = await api.checkoutOrder(payload, idempotencyKey);
         syncServerState(res.state);
+        const orderRef = res.order.orderNumber || res.order.code;
         const giftMsg = res.order.giftIncluded
           ? ` + Gift included: ${res.order.giftIncluded.name}`
           : '';
         showToast(
           res.order.payMethod === 'wallet'
-            ? `Order ${res.order.code} confirmed (${K(res.order.totalPaid)})${giftMsg}`
-            : `Order ${res.order.code} sent to ${res.order.merchant} for confirmation${giftMsg}`
+            ? `Direct Buy ${orderRef} confirmed (${K(res.order.totalPaid)})${giftMsg}`
+            : `Direct Buy ${orderRef} sent to ${res.order.merchant} for confirmation${giftMsg}`
         );
       } catch (err) {
         return err instanceof Error ? err.message : 'Checkout failed';
@@ -1063,6 +1209,10 @@ export default function App() {
   const unreadCount =
     (state.role ? state.nt.filter((x) => !x.s).length : 0) + triggeredPriceAlertCount;
   const roleNotifications = state.role ? state.nt : [];
+  const totalCartUnits = useMemo(
+    () => cart.reduce((sum, item) => sum + item.quantity, 0),
+    [cart]
+  );
 
   return (
     <div id="app">
@@ -1072,6 +1222,11 @@ export default function App() {
         tab={state.tab}
         view={state.view}
         unreadCount={unreadCount}
+        cartCount={totalCartUnits}
+        onOpenCart={() => {
+          setCartInitialView('cart');
+          setCartDrawerOpen(true);
+        }}
         tickerPayload={tickerPayload}
         onTickerNavigate={handleTickerNavigate}
         onGo={go}
@@ -1099,6 +1254,7 @@ export default function App() {
         {(state.role === null ||
           state.role === 'member' ||
           state.view === 'prod' ||
+          state.view === 'shop' ||
           ((state.role === 'admin' || state.role === 'lender') && state.view === 'track')) && (
           <MemberView
             state={state}
@@ -1128,7 +1284,12 @@ export default function App() {
             onRotateGroup={(pid, gn) => void handleRotateGroup(pid, gn)}
             onCopyLedger={handleCopyLedger}
             onOpenDeposit={() => setModal({ type: 'deposit' })}
-            onOpenCheckout={(pid) => setModal({ type: 'checkout', pid })}
+            onOpenCheckout={(pid, initialQty) => setModal({ type: 'checkout', pid, initialQty })}
+            onAddToCart={handleAddToCart}
+            onOpenTrackOrder={() => {
+              setCartInitialView('track');
+              setCartDrawerOpen(true);
+            }}
             onOpenLoanModal={(lenderId, pid, gn) =>
               setModal({ type: 'loan', lenderId, pid, gn })
             }
@@ -1161,7 +1322,7 @@ export default function App() {
           />
         )}
 
-        {state.role === 'merchant' && state.view !== 'prod' && (
+        {state.role === 'merchant' && state.view !== 'prod' && state.view !== 'shop' && (
           <MerchantView
             state={state}
             onGo={go}
@@ -1199,7 +1360,10 @@ export default function App() {
           />
         )}
 
-        {state.role === 'lender' && state.view !== 'prod' && state.view !== 'track' && (
+        {state.role === 'lender' &&
+          state.view !== 'prod' &&
+          state.view !== 'shop' &&
+          state.view !== 'track' && (
           <LenderView
             state={state}
             onGo={go}
@@ -1333,12 +1497,14 @@ export default function App() {
       <Modals
         modal={modal}
         onClose={() => setModal(null)}
+        userRole={state.role}
         isGuest={!state.role}
         onGoToProfile={() => go('profile')}
         tillGlobal={state.till}
         merchantWallet={state.mw}
         memberWallet={state.wallet}
         loanCredit={state.loanCredit || 0}
+        savedDelivery={state.savedDelivery}
         notifications={roleNotifications}
         products={state.products}
         myGroups={state.my}
@@ -1353,6 +1519,10 @@ export default function App() {
         onSubmitUpload={handleUploadProduct}
         onSubmitProductPromos={handleUpdateProductPromotions}
         onSubmitCheckout={handleCheckoutOrder}
+        onOpenTrackOrder={() => {
+          setCartInitialView('track');
+          setCartDrawerOpen(true);
+        }}
         campaignSettings={state.campaignSettings}
         giftCatalog={state.giftCatalog}
         onSubmitSubscribe={handleSubscribe}
@@ -1366,6 +1536,20 @@ export default function App() {
         onOpenSettings={handleOpenSettings}
         onTogglePrivateAlerts={(enabled) => void handleUpdateSettings({ privateAlerts: enabled })}
         onToast={showToast}
+      />
+
+      <CartDrawer
+        open={cartDrawerOpen}
+        onClose={() => setCartDrawerOpen(false)}
+        state={state}
+        cart={cart}
+        onUpdateQty={handleUpdateCartQty}
+        onRemoveItem={handleRemoveCartItem}
+        onClearCart={handleClearCart}
+        onSyncServerState={syncServerState}
+        onViewProduct={(pid) => go('home', 'prod', pid)}
+        onToast={showToast}
+        initialView={cartInitialView}
       />
 
       {authModalMode && (

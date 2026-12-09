@@ -9,6 +9,8 @@ import type {
   AppState,
   AuditLogEntry,
   CampaignSettings,
+  CartItem,
+  DeliveryDetails,
   DepositItem,
   GiftCatalogItem,
   GroupMember,
@@ -167,6 +169,8 @@ export interface ServerDatabase {
   campaignSettings?: CampaignSettings;
   giftCatalog?: GiftCatalogItem[];
   orders?: OrderRecord[];
+  cartByUser?: Record<string, CartItem[]>;
+  deliveryProfileByUser?: Record<string, DeliveryDetails>;
   tickerItems?: TickerItem[];
   tickerSettings?: TickerSettings;
   migrationsApplied?: string[];
@@ -371,6 +375,8 @@ function createInitialDb(
     },
     giftCatalog: DEFAULT_GIFT_CATALOG.map((g) => ({ ...g })),
     orders: [],
+    cartByUser: {},
+    deliveryProfileByUser: {},
     tickerItems: [],
     tickerSettings: { ...DEFAULT_TICKER_SETTINGS },
     migrationsApplied: [],
@@ -1285,9 +1291,16 @@ export function buildClientState(
     orders: (db.orders || []).filter((o) => {
       if (isEffectiveAdmin) return true;
       if (effectiveRole === 'merchant') return o.merchant === merchantNameForSession;
-      if (effectiveRole === 'member') return o.userId ? o.userId === session.userId : o.buyerName === session.name;
+      if (effectiveRole === 'member' || effectiveRole === 'lender') {
+        return o.userId ? o.userId === session.userId : o.buyerName === session.name;
+      }
       return false;
     }),
+    myPurchases: (db.orders || []).filter((o) =>
+      o.userId ? o.userId === session.userId : o.buyerName === session.name
+    ),
+    cart: (db.cartByUser?.[session.userId] || []).filter((c) => validProductIds.has(c.productId)),
+    savedDelivery: db.deliveryProfileByUser?.[session.userId] || null,
     tickerItems: isEffectiveAdmin
       ? (db.tickerItems || []).slice().sort((a, b) => a.priority - b.priority)
       : undefined,

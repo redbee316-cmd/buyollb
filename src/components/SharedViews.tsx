@@ -125,6 +125,8 @@ export const Header: React.FC<{
   tab: Tab;
   view: string | null;
   unreadCount: number;
+  cartCount?: number;
+  onOpenCart?: () => void;
   tickerPayload?: PublicTickerPayload | null;
   onTickerNavigate?: (link: string, item: ResolvedTickerItem) => void;
   onGo: (tab: Tab, view?: string | null, sel?: string | number | null) => void;
@@ -135,6 +137,8 @@ export const Header: React.FC<{
   tab,
   view,
   unreadCount,
+  cartCount = 0,
+  onOpenCart,
   tickerPayload = null,
   onTickerNavigate,
   onGo,
@@ -202,6 +206,28 @@ export const Header: React.FC<{
           }}
         >
           <PWAInstallButton />
+          {role !== 'admin' && onOpenCart && (
+            <button
+              type="button"
+              className="bell"
+              onClick={onOpenCart}
+              aria-label={`Direct Buy Cart (${cartCount} items)`}
+              title="Direct Buy Cart"
+              style={{
+                background: 'rgba(255, 255, 255, 0.72)',
+                border: '1px solid rgba(255, 102, 0, 0.3)',
+                borderRadius: '10px',
+                color: '#231409',
+                padding: '4px 8px',
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: '4px',
+              }}
+            >
+              🛒{cartCount > 0 && <i>{cartCount}</i>}
+            </button>
+          )}
           <button
             type="button"
             className="bell"

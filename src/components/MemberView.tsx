@@ -1,10 +1,21 @@
 import React from 'react';
-import { Bell, BellRing, HandCoins, Heart, HelpCircle, Search, Sparkles } from 'lucide-react';
+import { Bell, BellRing, HandCoins, Heart, HelpCircle, Info, Search, Sparkles, Users } from 'lucide-react';
 import {
+  DEFAULT_CAMPAIGN_SETTINGS,
   evaluateFreeGift,
   formatFreeShippingConditionNote,
 } from '../../shared/promotions';
+import {
+  DIRECT_BUY_EXPLANATION,
+  formatBulkTierRange,
+  getEffectiveMaxOrderQty,
+  getEffectiveMoq,
+  getNextBulkTierHint,
+  getOrderStatusLabel,
+  resolveDirectBuyUnitPrice,
+} from '../../shared/directBuy';
 import { LN } from '../utils/defaults';
+import { dismissGroupsHint, isGroupsHintDismissed } from '../utils/cartStorage';
 import { MemberPaymentProgressChart } from './MemberPaymentProgressChart';
 import type { AppState, MyGroupEntry, Product, ProductGroup, Tab, UserSettings } from '../types/buyoll';
 import type { PriceAlert } from '../utils/priceAlerts';
@@ -63,7 +74,9 @@ interface MemberViewProps {
   onRotateGroup: (pid: number, gn: string) => void;
   onCopyLedger: (pid: number, gn: string) => void;
   onOpenDeposit: () => void;
-  onOpenCheckout?: (pid: number) => void;
+  onOpenCheckout?: (pid: number, initialQty?: number) => void;
+  onAddToCart?: (product: Product, quantity?: number) => void;
+  onOpenTrackOrder?: () => void;
   onOpenLoanModal: (lenderId: number, pid?: number, gn?: string) => void;
   onDecideLoan?: (id: number, approve: boolean) => void;
   onDirectDisburseLoan?: (
@@ -119,6 +132,8 @@ export const MemberView: React.FC<MemberViewProps> = ({
   onCopyLedger,
   onOpenDeposit,
   onOpenCheckout,
+  onAddToCart,
+  onOpenTrackOrder,
   onOpenLoanModal,
   onDecideLoan,
   onDirectDisburseLoan,
@@ -161,9 +176,37 @@ export const MemberView: React.FC<MemberViewProps> = ({
   >({});
   const [submittingLoanIds, setSubmittingLoanIds] = React.useState<Record<number, boolean>>({});
   const [loanIdemKeys] = React.useState<Record<number, string>>({});
+  const [prodQty, setProdQty] = React.useState<number>(1);
+  const [groupsHintDismissed, setGroupsHintDismissed] = React.useState<boolean>(() =>
+    isGroupsHintDismissed()
+  );
+  const groupsSectionRef = React.useRef<HTMLDivElement | null>(null);
+  const pendingScrollToGroupsRef = React.useRef<number | null>(null);
 
   const prod = (id: number | string | null) => state.products.find((x) => x.id === Number(id));
   const grp = (pid: number | string | null, n: string) => prod(pid)?.g.find((x) => x.n === n);
+
+  React.useEffect(() => {
+    if (v === 'prod' && sel != null) {
+      const target = state.products.find((x) => x.id === Number(sel));
+      if (target) {
+        setProdQty(getEffectiveMoq(target));
+      } else {
+        setProdQty(1);
+      }
+      if (pendingScrollToGroupsRef.current === Number(sel)) {
+        pendingScrollToGroupsRef.current = null;
+        const timer = window.setTimeout(() => {
+          const section = groupsSectionRef.current;
+          if (section) {
+            section.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            section.focus({ preventScroll: true });
+          }
+        }, 0);
+        return () => window.clearTimeout(timer);
+      }
+    }
+  }, [v, sel, state.products]);
 
   const renderGroupAction = (p: Product, g: ProductGroup) => {
     const m = state.my.find((x) => x.pid === p.id && x.g === g.n);
@@ -226,15 +269,27 @@ export const MemberView: React.FC<MemberViewProps> = ({
     const p = prod(sel);
     if (!p) return null;
     const camp = p.activeCampaign || null;
-    const displayPrice = camp ? camp.campaignPrice : (p.effectivePrice ?? p.p);
+    const moq = getEffectiveMoq(p);
+    const maxOrderQty = Math.max(moq, getEffectiveMaxOrderQty(p));
+    const activeQty = Math.max(moq, Math.min(maxOrderQty, prodQty || moq));
+    const priceRes = resolveDirectBuyUnitPrice(
+      p,
+      activeQty,
+      state.campaignSettings || DEFAULT_CAMPAIGN_SETTINGS
+    );
+    const displayPrice = priceRes.unitPrice;
     const strikePrice = camp ? p.p : p.o;
     const discount = camp ? camp.discountPercent : dc(p);
     const giftEval = evaluateFreeGift(p);
     const shippingCondition = formatFreeShippingConditionNote(p.freeShipping);
+    const nextTier = getNextBulkTierHint(p, activeQty);
+    const isOwnMerchantProduct =
+      state.role === 'merchant' &&
+      (state.name || '').trim().toLowerCase() === p.m.trim().toLowerCase();
     const saved = isWishlisted(p.id);
     const activeAlert = priceAlerts.find((a) => a.productId === p.id) || null;
     const alertTriggered = Boolean(activeAlert && displayPrice <= activeAlert.targetPrice);
-    const returnTab: Tab = state.role && state.role !== 'member' ? 'wishlist' : 'home';
+    const returnTab: Tab = 'home';
     return (
       <>
         <PageTop title="Product Details" backTab={returnTab} onBack={() => onGo(returnTab)} />
@@ -420,22 +475,149 @@ export const MemberView: React.FC<MemberViewProps> = ({
               </div>
             )}
 
-            {onOpenCheckout && p.stock > 0 && (
-              <button
-                type="button"
-                className="btn y bl"
-                style={{ margin: '8px 0' }}
-                onClick={() => {
-                  if (!state.role) {
-                    onRequireAuth('member-login', 'Log in or register to buy directly or join a group');
-                    return;
-                  }
-                  onOpenCheckout(p.id);
-                }}
+            {Array.isArray(p.bulkTiers) && p.bulkTiers.length > 0 && (
+              <div
+                className="card"
+                style={{ margin: '8px 0', background: '#f8fafc', borderColor: '#e2e8f0' }}
               >
-                🛍️ Buy Now — {K(displayPrice)}
-                {p.freeShipping?.enabled && !p.freeShipping.minOrderAmount ? ' (Free Shipping)' : ''}
-              </button>
+                <div className="row sp" style={{ marginBottom: '6px' }}>
+                  <b style={{ fontSize: '13px' }}>📦 Bulk / Wholesale Price Tiers</b>
+                  {p.allowCampaignTierStack && (
+                    <span className="bd" style={{ fontSize: '10px' }}>
+                      Stacks with seasonal sale
+                    </span>
+                  )}
+                </div>
+                <div className="row" style={{ gap: '6px', flexWrap: 'wrap' }}>
+                  {p.bulkTiers.map((tier, idx) => {
+                    const isActive =
+                      priceRes.appliedTier?.minQty === tier.minQty &&
+                      priceRes.appliedTier?.unitPrice === tier.unitPrice;
+                    return (
+                      <button
+                        key={idx}
+                        type="button"
+                        className={`btn sm ${isActive ? 'y' : 'o'}`}
+                        disabled={tier.minQty > p.stock}
+                        onClick={() =>
+                          setProdQty(Math.min(maxOrderQty, Math.max(moq, tier.minQty)))
+                        }
+                        style={{ fontSize: '12px', padding: '5px 9px' }}
+                      >
+                        {formatBulkTierRange(tier)}: <b>{K(tier.unitPrice)}</b>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {p.stock > 0 && (
+              <div
+                className="card"
+                style={{ margin: '8px 0', background: '#fffaf5', borderColor: '#fed7aa' }}
+              >
+                <div className="row sp" style={{ flexWrap: 'wrap', gap: '8px' }}>
+                  <div>
+                    <b style={{ fontSize: '13px' }}>Direct Buy Quantity</b>
+                    <div className="mu">
+                      {moq > 1 ? `MOQ ${moq} · ` : ''}Max {maxOrderQty} per order · Subtotal:{' '}
+                      <b>{K(displayPrice * activeQty)}</b>
+                    </div>
+                  </div>
+                  <div className="row" style={{ gap: '4px' }}>
+                    <button
+                      type="button"
+                      className="btn o sm"
+                      disabled={activeQty <= moq}
+                      onClick={() => setProdQty(Math.max(moq, activeQty - 1))}
+                    >
+                      −
+                    </button>
+                    <input
+                      type="number"
+                      aria-label="Direct Buy Quantity"
+                      min={moq}
+                      max={maxOrderQty}
+                      value={activeQty}
+                      onChange={(e) => {
+                        const raw = Math.floor(Number(e.target.value) || moq);
+                        setProdQty(Math.max(moq, Math.min(maxOrderQty, raw)));
+                      }}
+                      style={{ width: '64px', margin: 0, textAlign: 'center', padding: '5px' }}
+                    />
+                    <button
+                      type="button"
+                      className="btn o sm"
+                      disabled={activeQty >= maxOrderQty}
+                      onClick={() => setProdQty(Math.min(maxOrderQty, activeQty + 1))}
+                    >
+                      +
+                    </button>
+                  </div>
+                </div>
+                {nextTier && (
+                  <div className="mu" style={{ color: '#15803d', marginTop: '4px' }}>
+                    💡 Add {nextTier.unitsNeeded} more for {K(nextTier.unitPrice)}/unit
+                  </div>
+                )}
+              </div>
+            )}
+
+            {p.stock > 0 && (onOpenCheckout || onAddToCart) && (
+              <div style={{ margin: '8px 0' }}>
+                {isOwnMerchantProduct ? (
+                  <div className="card mu" style={{ margin: 0, background: '#f8fafc' }}>
+                    🏪 This is your own merchant listing. You can Direct Buy from any other Buyoll
+                    store.
+                  </div>
+                ) : (
+                  <div className="row" style={{ gap: '8px', flexWrap: 'wrap' }}>
+                    {onOpenCheckout && (
+                      <button
+                        type="button"
+                        className="btn y"
+                        style={{ flex: 2, minWidth: '170px', justifyContent: 'center' }}
+                        onClick={() => onOpenCheckout(p.id, activeQty)}
+                      >
+                        🛍️ Direct Buy — {K(displayPrice)}
+                        {p.freeShipping?.enabled && !p.freeShipping.minOrderAmount
+                          ? ' (Free Shipping)'
+                          : ''}
+                      </button>
+                    )}
+                    {onAddToCart && (
+                      <button
+                        type="button"
+                        className="btn o"
+                        style={{ flex: 1, minWidth: '130px', justifyContent: 'center' }}
+                        onClick={() => onAddToCart(p, activeQty)}
+                      >
+                        🛒 Add to Cart
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                <div
+                  className="row"
+                  style={{
+                    gap: '8px',
+                    alignItems: 'flex-start',
+                    marginTop: '8px',
+                    padding: '8px 10px',
+                    borderRadius: '10px',
+                    background: '#f8fafc',
+                    border: '1px solid #e2e8f0',
+                    fontSize: '12px',
+                    color: '#475569',
+                    lineHeight: 1.45,
+                  }}
+                >
+                  <Info size={15} style={{ flexShrink: 0, marginTop: '2px', color: '#e62e04' }} />
+                  <span>{DIRECT_BUY_EXPLANATION}</span>
+                </div>
+              </div>
             )}
 
             <div className="card row">
@@ -453,11 +635,18 @@ export const MemberView: React.FC<MemberViewProps> = ({
             </div>
           </div>
         </div>
-        <h3 style={{ margin: '14px 0 4px' }}>Choose a group (1–10 members)</h3>
-        <p className="mu" style={{ marginBottom: '8px' }}>
-          Fewer members = higher daily payment but you get the product sooner.
-        </p>
-        <div className="gcs">{p.g.map((g) => renderGroupCard(p, g))}</div>
+        <div
+          id="product-groups-section"
+          ref={groupsSectionRef}
+          tabIndex={-1}
+          style={{ outline: 'none' }}
+        >
+          <h3 style={{ margin: '14px 0 4px' }}>Choose a group (1–10 members)</h3>
+          <p className="mu" style={{ marginBottom: '8px' }}>
+            Fewer members = higher daily payment but you get the product sooner.
+          </p>
+          <div className="gcs">{p.g.map((g) => renderGroupCard(p, g))}</div>
+        </div>
       </>
     );
   }
@@ -1239,6 +1428,38 @@ export const MemberView: React.FC<MemberViewProps> = ({
     return (
       <>
         <PageTop title="Groups You Can Join" />
+        {!groupsHintDismissed && (
+          <div
+            className="card row sp"
+            style={{
+              gap: '8px',
+              alignItems: 'flex-start',
+              background: '#fffaf5',
+              borderColor: '#fed7aa',
+              padding: '10px 12px',
+              marginBottom: '8px',
+            }}
+          >
+            <div className="row" style={{ gap: '8px', alignItems: 'flex-start', flex: 1 }}>
+              <Info size={15} style={{ flexShrink: 0, marginTop: '2px', color: '#e62e04' }} />
+              <span style={{ fontSize: '12px', color: '#475569', lineHeight: 1.45 }}>
+                {DIRECT_BUY_EXPLANATION}
+              </span>
+            </div>
+            <button
+              type="button"
+              className="btn o sm"
+              aria-label="Dismiss explanation"
+              onClick={() => {
+                dismissGroupsHint();
+                setGroupsHintDismissed(true);
+              }}
+              style={{ padding: '2px 7px', fontSize: '11px' }}
+            >
+              ✕
+            </button>
+          </div>
+        )}
         <input
           placeholder="🔍 Search groups..."
           value={groupQuery}
@@ -1659,7 +1880,9 @@ export const MemberView: React.FC<MemberViewProps> = ({
         />
         {(state.orders || []).length > 0 && (
           <div className="card" style={{ marginTop: '12px' }}>
-            <h3 style={{ marginBottom: '8px' }}>📦 My Direct Orders &amp; Receipts ({(state.orders || []).length})</h3>
+            <h3 style={{ marginBottom: '8px' }}>
+              📦 My Direct Buy Orders &amp; Receipts ({(state.orders || []).length})
+            </h3>
             {(state.orders || []).map((ord) => (
               <div
                 key={ord.id}
@@ -1668,7 +1891,7 @@ export const MemberView: React.FC<MemberViewProps> = ({
               >
                 <div className="row sp" style={{ flexWrap: 'wrap', gap: '6px' }}>
                   <b>
-                    {ord.productName} × {ord.quantity}
+                    {ord.orderNumber || ord.code} · {ord.productName} × {ord.quantity}
                   </b>
                   <span
                     className={`bd ${
@@ -1679,16 +1902,33 @@ export const MemberView: React.FC<MemberViewProps> = ({
                           : ''
                     }`}
                   >
-                    {ord.status.replace('_', ' ')}
+                    {getOrderStatusLabel(ord.status)}
                   </span>
                 </div>
                 <div className="mu" style={{ marginTop: '3px' }}>
-                  Receipt: <b>{ord.code}</b> · {ord.merchant} · {ord.country}
+                  Payment Code: <b>{ord.code}</b> · {ord.merchant} (Till {ord.till}) · {ord.country}
                   <br />
                   Items: <b>{K(ord.itemSubtotal)}</b> · Shipping:{' '}
                   <b>{ord.freeShippingApplied ? 'Free Shipping (KSh 0)' : K(ord.shippingFee)}</b> ·
                   Total: <b>{K(ord.totalPaid)}</b>
+                  {ord.delivery && (
+                    <>
+                      <br />
+                      Deliver to: {ord.delivery.fullName} ({ord.delivery.phone}) ·{' '}
+                      {ord.delivery.street}, {ord.delivery.town}
+                    </>
+                  )}
                 </div>
+                {Array.isArray(ord.items) && ord.items.length > 1 && (
+                  <div style={{ marginTop: '4px', fontSize: '12px' }}>
+                    {ord.items.map((li) => (
+                      <div key={li.productId} className="mu">
+                        • {li.productName} × {li.quantity} @ {K(li.unitPrice)} ={' '}
+                        <b>{K(li.itemSubtotal)}</b>
+                      </div>
+                    ))}
+                  </div>
+                )}
                 {ord.giftIncluded && (
                   <div className="row" style={{ marginTop: '6px', gap: '6px' }}>
                     <GiftThumbnail src={ord.giftIncluded.imageUrl} alt={ord.giftIncluded.name} size={24} />
@@ -1766,6 +2006,19 @@ export const MemberView: React.FC<MemberViewProps> = ({
 
   return (
     <>
+      {(state.role === 'merchant' || state.role === 'lender') && (
+        <div
+          className="card row sp"
+          style={{ margin: '0 0 10px', background: '#fff7ed', borderColor: '#fed7aa' }}
+        >
+          <span className="mu" style={{ color: '#9a3412' }}>
+            Browsing Marketplace Direct Buy as {state.role === 'merchant' ? 'Merchant' : 'Lender'}
+          </span>
+          <button type="button" className="btn o sm" onClick={() => onGo('home', null)}>
+            ← Back to Dashboard
+          </button>
+        </div>
+      )}
       <div className="ban">
         <div className="row sp" style={{ flexWrap: 'wrap', gap: '12px' }}>
           <div style={{ flex: 1, minWidth: '260px' }}>
@@ -1777,6 +2030,16 @@ export const MemberView: React.FC<MemberViewProps> = ({
               <button className="btn y sm" onClick={() => onGo('groups')}>
                 Browse groups →
               </button>
+              {onOpenTrackOrder && (
+                <button
+                  type="button"
+                  className="btn sm"
+                  style={{ background: '#ffffff26', border: '1px solid #ffffff44', color: '#fff' }}
+                  onClick={onOpenTrackOrder}
+                >
+                  📦 Track Direct Buy Order
+                </button>
+              )}
               <button
                 type="button"
                 className="btn sm"
@@ -2201,6 +2464,13 @@ export const MemberView: React.FC<MemberViewProps> = ({
                       </span>
                     </div>
                   )}
+                  {Array.isArray(p.bulkTiers) && p.bulkTiers.length > 0 && (
+                    <div>
+                      <span className="bd p" style={{ fontSize: '10.5px', padding: '2px 6px' }}>
+                        📦 Bulk tiers from {K(p.bulkTiers[p.bulkTiers.length - 1].unitPrice)}
+                      </span>
+                    </div>
+                  )}
                   <div className="mu">
                     🏪 {p.m}
                     <br />
@@ -2249,13 +2519,40 @@ export const MemberView: React.FC<MemberViewProps> = ({
                     <div
                       style={{
                         display: 'grid',
-                        gridTemplateColumns: '1fr 1fr',
+                        gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)',
                         gap: '6px',
                       }}
                     >
                       <button
                         type="button"
                         className="btn o sm"
+                        aria-label={`Group Buy ${p.n}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          pendingScrollToGroupsRef.current = p.id;
+                          onGo('home', 'prod', p.id);
+                        }}
+                        style={{
+                          borderColor: '#fca5a5',
+                          background: '#fff1f0',
+                          color: '#e62e04',
+                          fontSize: '11.5px',
+                          fontWeight: 700,
+                          padding: '6px 4px',
+                          gap: '4px',
+                          minWidth: 0,
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        <Users size={13} style={{ flexShrink: 0 }} />
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                          Group Buy
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn o sm"
+                        aria-label={`Guide for ${p.n}`}
                         onClick={(e) => {
                           e.stopPropagation();
                           onOpenOnboarding(p.id);
@@ -2266,30 +2563,82 @@ export const MemberView: React.FC<MemberViewProps> = ({
                           color: '#334155',
                           fontSize: '11.5px',
                           fontWeight: 700,
-                          padding: '6px 8px',
+                          padding: '6px 4px',
+                          gap: '4px',
+                          minWidth: 0,
+                          whiteSpace: 'nowrap',
                         }}
                       >
-                        <HelpCircle size={13} /> Guide
-                      </button>
-                      <button
-                        type="button"
-                        className="btn o sm"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onOpenProductAI(p.id);
-                        }}
-                        style={{
-                          borderColor: '#fed7aa',
-                          background: '#fff7ed',
-                          color: '#c2410c',
-                          fontSize: '11.5px',
-                          fontWeight: 700,
-                          padding: '6px 8px',
-                        }}
-                      >
-                        <Sparkles size={13} /> Buyoll.AI
+                        <HelpCircle size={13} style={{ flexShrink: 0 }} />
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                          Guide
+                        </span>
                       </button>
                     </div>
+                    {p.stock > 0 &&
+                      !(
+                        state.role === 'merchant' &&
+                        (state.name || '').trim().toLowerCase() === p.m.trim().toLowerCase()
+                      ) &&
+                      (onOpenCheckout || onAddToCart) && (
+                        <div
+                          style={{
+                            display: 'grid',
+                            gridTemplateColumns:
+                              onOpenCheckout && onAddToCart
+                                ? 'minmax(0, 1fr) minmax(0, 1fr)'
+                                : 'minmax(0, 1fr)',
+                            gap: '6px',
+                          }}
+                        >
+                          {onOpenCheckout && (
+                            <button
+                              type="button"
+                              className="btn y sm"
+                              aria-label={`Direct Buy ${p.n}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onOpenCheckout(p.id, getEffectiveMoq(p));
+                              }}
+                              style={{
+                                fontSize: '11px',
+                                fontWeight: 800,
+                                padding: '6px 4px',
+                                gap: '4px',
+                                minWidth: 0,
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                🛍️ Direct Buy
+                              </span>
+                            </button>
+                          )}
+                          {onAddToCart && (
+                            <button
+                              type="button"
+                              className="btn o sm"
+                              aria-label={`Add ${p.n} to Cart`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onAddToCart(p, getEffectiveMoq(p));
+                              }}
+                              style={{
+                                fontSize: '11px',
+                                fontWeight: 700,
+                                padding: '6px 4px',
+                                gap: '4px',
+                                minWidth: 0,
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                🛒 Add to Cart
+                              </span>
+                            </button>
+                          )}
+                        </div>
+                      )}
                   </div>
                 </div>
               </div>
