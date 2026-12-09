@@ -53,11 +53,11 @@ const FOOTER_TOPICS: Record<FooterTopicId, FooterTopic> = {
     sections: [
       {
         heading: 'How Rider Deliveries Work',
-        body: 'Whenever a 1–10 member Chamaa group completes a 10-day round, Buyoll dispatches the merchant product to the round receiver. Verified riders receive instant pickup notifications with merchant shop location and customer delivery details.',
+        body: 'Whenever a 1–10 member Chamaa group or buy direct completes a 10-day round, the merchant dispatches the product to the receiver and charges a delivery fee that will be paid to the delivery personnel. Merchant-verified riders receive instant pickup notifications from merchants with the merchant shop location and customer delivery details.',
       },
       {
         heading: 'Requirements & Earnings',
-        body: 'Valid Kenyan National ID, motorcycle or van license, active M-Pesa number, and smartphone. Riders earn per-drop delivery fees plus priority bonuses in Nairobi CBD, Thika, Nakuru, Mombasa, and Kisumu.',
+        body: 'Valid Kenyan National ID, motorcycle or van license, active M-Pesa number, and smartphone. Riders earn per-drop delivery fees plus priority bonuses in Nairobi CBD, Thika, Nakuru, Mombasa, and Kisumu, etc.',
       },
       {
         heading: 'How to Apply',
